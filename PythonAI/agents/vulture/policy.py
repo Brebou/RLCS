@@ -605,14 +605,20 @@ def _fm_state(v, seen):
 
 
 _FM_KINDS = (ctypes.c_int * 4)(0, 1, 2, 3)   # drift, orbit+, orbit-, approach
+_FM_KINDS_WINDOW = (ctypes.c_int * 1)(4)     # X3a: matched window-timer
 
 
-def fm_overlay(v, seen, frames=60, w_dmg=1.0, w_zone=0.0):
+def fm_overlay(v, seen, frames=60, w_dmg=1.0, w_zone=0.0, kinds=None):
     """Worst-case HP loss per candidate direction (24), from rollouts."""
     st = _fm_state(v, seen)
     out = (ctypes.c_double * 24)()
-    _fm_lib().fm_plan(ctypes.byref(st), 0, _FM_KINDS, 4, frames,
-                      w_dmg, w_zone, out)
+    if kinds is None:
+        _fm_lib().fm_plan(ctypes.byref(st), 0, _FM_KINDS, 4, frames,
+                          w_dmg, w_zone, out)
+    else:
+        ka = (ctypes.c_int * len(kinds))(*kinds)
+        _fm_lib().fm_plan(ctypes.byref(st), 0, ka, len(kinds), frames,
+                          w_dmg, w_zone, out)
     return list(out)
 
 
@@ -637,6 +643,7 @@ class Vulture:
             "my_mg_t": [], "dodge_acc": 0.0, "dodge_n": 0,
             "en_cmg_prev": 2.0, "en_csh_prev": 10.0, "en_cms_prev": 6.0,
             "closing_sum": 0.0, "d_hist": [],
+            "en_mg_my_cd": [],      # X3a: our cd_mg at each of their fires
         }
         self.weave_sign = 1.0
         self.weave_age = 0
@@ -720,6 +727,10 @@ class Vulture:
 
         if p["en_cmg_prev"] < 1.9 and en["cd_mg"] > 1.9:
             p["en_mg_t"].append(t)
+            # X3a archetype feature: OUR reload state at their fire moment.
+            # A window-timer fans only while our gun spends (harasser/joker
+            # identity); a spammer fans on cooldown regardless.
+            p["en_mg_my_cd"].append(me["cd_mg"])
         if p["en_csh_prev"] < 9.5 and en["cd_sh"] > 9.5:
             p["en_sh"] += 1
         if p["en_cms_prev"] < 5.5 and en["cd_ms"] > 5.5:
@@ -1283,12 +1294,36 @@ class Vulture:
                 and (en["cd_mg"] < 1.9 or ms_inbound or dist < 7.0)
                 and (self.pt["n"] % 2 == 0)):
             try:
+                # X3a archetype-matched enemy policy: once >=3 of their fans
+                # have been observed, classify the fire timing.  A window-timer
+                # (fires land while OUR gun spends, >=60%) swaps the generic
+                # on-cooldown ensemble for the FM_POL_WINDOW policy - the
+                # rollout then reproduces their real firing rhythm instead of
+                # over-pricing our reload windows (X2 root cause).
+                kinds = None
+                f = self.pt["en_mg_my_cd"]
+                if len(f) >= 3:
+                    wfrac = sum(1 for c in f if c > 0.5) / len(f)
+                    if wfrac >= 0.6:
+                        kinds = (4,)
                 pen = fm_overlay(v, self._fm_seen, frames=60,
-                                 w_dmg=float(os.environ.get("VULTURE_FM_W", "1.0")))
+                                 w_dmg=float(os.environ.get("VULTURE_FM_W", "1.0")),
+                                 kinds=kinds)
                 base = min(pen)
+                # X3a lethality veto: reordering knife-window candidates flips
+                # semi-overfit games (forensics: identical 2 losses with the
+                # generic AND the matched ensemble - the perturbation itself,
+                # not the model, was the cost).  So the overlay now stays
+                # SILENT unless the rollout shows a death-class danger gap
+                # (default 300 HP inside the horizon): the base heuristics
+                # keep command when they are adequate, the FM overrides only
+                # what they are structurally blind to (warhead lanes,
+                # point-blank crossfire, corner seal).  0 restores the
+                # pure-reordering overlay.
+                th = float(os.environ.get("VULTURE_FM_TH", "300"))
                 fw = float(os.environ.get("VULTURE_FM_BLEND", "0.5"))
                 for i in range(NDIR):
-                    scores[i] -= fw * (pen[i] - base)
+                    scores[i] -= fw * max(0.0, pen[i] - base - th)
             except Exception:
                 pass
         # bore-line shadow: when their muzzle lane is live, our candidates pay

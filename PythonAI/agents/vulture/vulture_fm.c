@@ -705,7 +705,8 @@ void fm_get_dbg(int* kind, double* x, double* y, int* owner)
  * state, so its fans/warheads interleave with ours exactly as in the engine.
  */
 
-enum { FM_POL_DRIFT = 0, FM_POL_ORBIT_CCW = 1, FM_POL_ORBIT_CW = 2, FM_POL_APPROACH = 3 };
+enum { FM_POL_DRIFT = 0, FM_POL_ORBIT_CCW = 1, FM_POL_ORBIT_CW = 2, FM_POL_APPROACH = 3,
+       FM_POL_WINDOW = 4 };
 
 static void pol_act(const FMState* s, int en, int me, int kind, FMAct* a)
 {
@@ -721,6 +722,15 @@ static void pol_act(const FMState* s, int en, int me, int kind, FMAct* a)
         case FM_POL_ORBIT_CCW: mx = -uy; my = ux; break;
         case FM_POL_ORBIT_CW:  mx = uy; my = -ux; break;
         case FM_POL_APPROACH:  mx = ux; my = uy; break;
+        case FM_POL_WINDOW:    /* window-timer: hold the 3.2..5.5 band, fan
+                                  ONLY while OUR gun is spent.  This is the
+                                  harasser/joker identity the generic
+                                  on-cooldown ensemble mis-times (X2
+                                  forensics, harasser 977028012). */
+            if (d < 3.2)      { mx = -ux; my = -uy; }
+            else if (d > 5.5) { mx = ux;  my = uy;  }
+            else              { mx = -uy; my = ux;  }
+            break;
         default:               /* drift: keep moving, else close on us */
             if (sp > 1.0) { mx = e->vx / sp; my = e->vy / sp; }
             else          { mx = -ux; my = -uy; }
@@ -735,6 +745,11 @@ static void pol_act(const FMState* s, int en, int me, int kind, FMAct* a)
     a->mx = mx; a->my = my; a->ax = ax; a->ay = ay;
     a->mg = (e->cd_mg == 0);
     a->ms = (e->cd_ms == 0);
+    if (kind == FM_POL_WINDOW) {
+        /* the window-timer's steel only flies inside OUR reload window */
+        a->mg = a->mg && (m->cd_mg > 0.35);
+        a->ms = a->ms && (m->cd_ms > 0.20);
+    }
     a->sh = 0; a->da = 0;
 }
 
