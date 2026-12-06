@@ -503,7 +503,30 @@ class _FMStateC(ctypes.Structure):
 def _fm_lib():
     global _FM_LIB
     if _FM_LIB is None:
-        lib = ctypes.CDLL(os.path.join(AGENT_DIR, "vulture_fm.so"))
+        # build-from-source fallback (submission robustness): the .so is
+        # platform-specific - on a machine without a matching binary (or
+        # without one at all), compile vulture_fm.c once, exactly like
+        # vulture_core does. Without this, a tournament host with a
+        # different OS silently degrades Middle to FM-less Vulture.
+        so = os.path.join(AGENT_DIR, "vulture_fm.so")
+        if not os.path.exists(so) and not os.environ.get("VULTURE_NO_C"):
+            try:
+                import subprocess
+                import tempfile
+                out = so
+                try:
+                    with open(out, "wb") as _t:
+                        pass          # probe writability of AGENT_DIR
+                    os.remove(out)
+                except Exception:
+                    out = os.path.join(tempfile.gettempdir(),
+                                       "vulture_fm_build.so")
+                subprocess.run(["cc", "-O3", "-fPIC", "-shared", "-o", out,
+                                os.path.join(AGENT_DIR, "vulture_fm.c")],
+                               check=True, timeout=30, capture_output=True)
+            except Exception:
+                pass
+        lib = ctypes.CDLL(so)
         lib.fm_plan.argtypes = [ctypes.POINTER(_FMStateC), ctypes.c_int,
                                 ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                 ctypes.c_int, ctypes.c_double, ctypes.c_double,

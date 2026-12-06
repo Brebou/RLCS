@@ -416,12 +416,263 @@ def _py_score(mex, mey, enx, eny, en_cmg, en_hp_frac, bullets, missiles,
 # ---------------------------------------------------------------------------
 # The brain
 # ---------------------------------------------------------------------------
+
+# ======================================================================
+# X2: forward-model rollout overlay (vulture_fm.so)
+# ---------------------------------------------------------------------
+# A source-faithful float64 simulator of the engine (see vulture_fm.c,
+# fidelity-gated at <0.09u over 1s horizons on 6 recorded matches).  Each
+# decision, the 24 candidate directions are rolled out ~1s against an
+# ensemble of open-loop enemy policies (drift / orbit x2 / retreat, all
+# fanning + missiling on cooldown); the worst-case HP loss per direction
+# is priced into the vc_score movement scores.  This upgrades the CPA
+# heuristics with TRUE projectile simulation: guided warheads steering on
+# our aim, fan interleaving, shield blocks, wall detonations, dash i-frames.
+# Budget: 0.98us/frame measured -> 24 dirs x 4 policies x 60 frames ~ 5.6ms
+# per call; gated to threat positions and every other decision (~1ms mean).
+# Env: VULTURE_FM=0 disables; VULTURE_FM_W scales the blend weight.
+# ======================================================================
+
+# X2 verdict (evidence-gated, same doctrine as memory): the FM overlay is a
+# wash on the full population - fresh-seed RR 78/80 (on) vs 79/80 (off),
+# standing RR 119/120 (on, blend 0.5) vs 120/120 (off) - despite winning its
+# targeted A/B panel 36/36 vs 34/36 (harasser/joker 285080862 warhead-knife
+# saves).  Knife windows are tuned too tight for ensemble-mispriced
+# perturbations; default OFF, knob-only (VULTURE_FM=1), until X3 (RHEA over
+# the same FM) can price windows with a matched opponent model.
+_FM_ON = os.environ.get("VULTURE_FM", "0") == "1"
+_FM_LIB = None
+
+
+class _FMTankC(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("vx", ctypes.c_double), ("vy", ctypes.c_double),
+                ("ax", ctypes.c_double), ("ay", ctypes.c_double),
+                ("lmx", ctypes.c_double), ("lmy", ctypes.c_double),
+                ("hp", ctypes.c_double),
+                ("cd_mg", ctypes.c_int), ("cd_ms", ctypes.c_int),
+                ("cd_sh", ctypes.c_int), ("cd_da", ctypes.c_int),
+                ("dash_t", ctypes.c_int),
+                ("pdvx", ctypes.c_double), ("pdvy", ctypes.c_double),
+                ("burst_next", ctypes.c_int), ("burst_left", ctypes.c_int),
+                ("burst_age", ctypes.c_int), ("dead", ctypes.c_int)]
+
+
+class _FMBulletC(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("vx", ctypes.c_double), ("vy", ctypes.c_double),
+                ("owner", ctypes.c_int), ("alive", ctypes.c_int),
+                ("life", ctypes.c_int), ("dying", ctypes.c_int)]
+
+
+class _FMMissileC(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("vx", ctypes.c_double), ("vy", ctypes.c_double),
+                ("rot", ctypes.c_double),
+                ("owner", ctypes.c_int), ("alive", ctypes.c_int),
+                ("life", ctypes.c_int), ("dying", ctypes.c_int),
+                ("travelled", ctypes.c_double),
+                ("armed", ctypes.c_int), ("fizzled", ctypes.c_int),
+                ("prev_tanks", ctypes.c_uint), ("prev_shields", ctypes.c_uint)]
+
+
+class _FMShieldC(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("rot", ctypes.c_double), ("hp", ctypes.c_double),
+                ("owner", ctypes.c_int), ("alive", ctypes.c_int),
+                ("life", ctypes.c_int), ("dying", ctypes.c_int)]
+
+
+class _FMWallC(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double),
+                ("hx", ctypes.c_double), ("hy", ctypes.c_double),
+                ("c", ctypes.c_double), ("s", ctypes.c_double)]
+
+
+class _FMStateC(ctypes.Structure):
+    _fields_ = [("tank", _FMTankC * 2),
+                ("b", _FMBulletC * 128), ("nb", ctypes.c_int),
+                ("m", _FMMissileC * 32), ("nm", ctypes.c_int),
+                ("sh", _FMShieldC * 16), ("nsh", ctypes.c_int),
+                ("w", _FMWallC * 32), ("nw", ctypes.c_int),
+                ("frame", ctypes.c_int),
+                ("zx", ctypes.c_double), ("zy", ctypes.c_double),
+                ("over", ctypes.c_int), ("winner", ctypes.c_int)]
+
+
+def _fm_lib():
+    global _FM_LIB
+    if _FM_LIB is None:
+        # build-from-source fallback (submission robustness): the .so is
+        # platform-specific - on a machine without a matching binary (or
+        # without one at all), compile vulture_fm.c once, exactly like
+        # vulture_core does. Without this, a tournament host with a
+        # different OS silently degrades Middle to FM-less Vulture.
+        so = os.path.join(AGENT_DIR, "vulture_fm.so")
+        if not os.path.exists(so) and not os.environ.get("VULTURE_NO_C"):
+            try:
+                import subprocess
+                import tempfile
+                out = so
+                try:
+                    with open(out, "wb") as _t:
+                        pass          # probe writability of AGENT_DIR
+                    os.remove(out)
+                except Exception:
+                    out = os.path.join(tempfile.gettempdir(),
+                                       "vulture_fm_build.so")
+                subprocess.run(["cc", "-O3", "-fPIC", "-shared", "-o", out,
+                                os.path.join(AGENT_DIR, "vulture_fm.c")],
+                               check=True, timeout=30, capture_output=True)
+            except Exception:
+                pass
+        lib = ctypes.CDLL(so)
+        lib.fm_plan.argtypes = [ctypes.POINTER(_FMStateC), ctypes.c_int,
+                                ctypes.POINTER(ctypes.c_int), ctypes.c_int,
+                                ctypes.c_int, ctypes.c_double, ctypes.c_double,
+                                ctypes.POINTER(ctypes.c_double)]
+        lib.fm_plan_dash.argtypes = lib.fm_plan.argtypes
+        lib.fm_reset.argtypes = [ctypes.POINTER(_FMStateC)]
+        lib.fm_set_walls.argtypes = [ctypes.POINTER(_FMStateC),
+                                     ctypes.POINTER(ctypes.c_double), ctypes.c_int]
+        _FM_LIB = lib
+    return _FM_LIB
+
+
+def _fm_fill_tank(t, s, owner, v):
+    """s: ship dict -> FM tank struct (owner 0 = self, 1 = enemy)."""
+    if s is None:
+        t.dead = 1
+        return
+    t.x, t.y = s["x"], s["y"]
+    t.vx, t.vy = s["vx"], s["vy"]
+    ax, ay = s["ax"], s["ay"]
+    n = math.hypot(ax, ay)
+    if n > 1e-9:
+        t.ax, t.ay = ax / n, ay / n
+    else:
+        t.ax, t.ay = (1.0, 0.0) if owner == 0 else (-1.0, 0.0)
+    sp = math.hypot(s["vx"], s["vy"])
+    if sp > 10.0:                      # dashing: LastMovingDirection ~ velocity
+        t.lmx, t.lmy = s["vx"] / sp, s["vy"] / sp
+    else:
+        t.lmx, t.lmy = math.cos(s.get("rot", 0.0)), math.sin(s.get("rot", 0.0))
+    t.hp = s["hp"]
+    t.cd_mg = int(round(s["cd_mg"] * 60))
+    t.cd_ms = int(round(s["cd_ms"] * 60))
+    t.cd_sh = int(round(s["cd_sh"] * 60))
+    t.cd_da = int(round(s["cd_da"] * 60))
+    # dashing while frames_since_dash < 9; cd_da = 42 - frames_since_dash
+    t.dash_t = max(0, t.cd_da - 33)
+    t.pdvx, t.pdvy = t.lmx * 7.0, t.lmy * 7.0
+    # MG burst reconstruction: burst lasts 30 frames, cd 120; bullet i at 3i
+    if 90 < t.cd_mg < 120:
+        age = 120 - t.cd_mg
+        spawned = sum(1 for i in range(10) if max(1, 3 * i) <= age)
+        t.burst_next, t.burst_left, t.burst_age = spawned, 10 - spawned, age
+    else:
+        t.burst_next, t.burst_left, t.burst_age = 0, 0, 0
+
+
+def _fm_state(v, seen):
+    """view -> FMState (owner 0 = self). seen: {(x,y)->first frame} for shield age."""
+    lib = _fm_lib()
+    st = _FMStateC()
+    lib.fm_reset(ctypes.byref(st))
+    me, en = v["me"], v["en"]
+    _fm_fill_tank(st.tank[0], me, 0, v)
+    _fm_fill_tank(st.tank[1], en, 1, v)
+    frame = int(v["frame"])
+    nb = 0
+    for row in v.get("mbullets", ()):
+        b = st.b[nb]; b.x, b.y, b.vx, b.vy = row[0], row[1], row[2], row[3]
+        b.owner, b.alive, b.life = 0, 1, 600; nb += 1
+    for row in v.get("ebullets", ()):
+        b = st.b[nb]; b.x, b.y, b.vx, b.vy = row[0], row[1], row[2], row[3]
+        b.owner, b.alive, b.life = 1, 1, 600; nb += 1
+    st.nb = nb
+    nm = 0
+    for own, key in ((0, "mmissiles"), (1, "emissiles")):
+        for row in v.get(key, ()):
+            m = st.m[nm]
+            m.x, m.y, m.vx, m.vy = row[0], row[1], row[2], row[3]
+            m.rot = math.atan2(m.vy, m.vx) if (m.vx or m.vy) else 0.0
+            m.owner, m.alive, m.life = own, 1, 300
+            m.armed, m.travelled = 1, 2.0
+            nm += 1
+    st.nm = nm
+    nsh = 0
+    for row in v.get("obb", ()):
+        if row[6] == 0.0:
+            continue
+        k = st.sh[nsh]
+        k.x, k.y = row[0], row[1]
+        k.rot = math.atan2(row[5], row[4])
+        k.owner = 0 if row[6] == 2.0 else 1
+        k.hp = 1500.0
+        key = (round(k.x, 1), round(k.y, 1))
+        if key not in seen:
+            seen[key] = frame
+        k.life = max(30, 600 - (frame - seen[key]))
+        k.alive = 1
+        nsh += 1
+    st.nsh = nsh
+    walls = [r for r in v.get("obb", ()) if r[6] == 0.0]
+    flat = []
+    for r in walls:
+        flat.extend([r[0], r[1], r[2], r[3], math.atan2(r[5], r[4])])
+    arr = (ctypes.c_double * max(1, len(flat))) (*flat) if flat else None
+    if arr is not None:
+        lib.fm_set_walls(ctypes.byref(st), arr, len(walls))
+    st.frame = frame
+    return st
+
+
+_FM_KINDS = (ctypes.c_int * 4)(0, 1, 2, 3)   # drift, orbit+, orbit-, approach
+_FM_KINDS_WINDOW = (ctypes.c_int * 1)(4)     # X3a: matched window-timer
+
+
+def _nearest_cand(x, y):
+    """Index of the 24-direction candidate closest to a unit vector."""
+    if x == 0.0 and y == 0.0:
+        return 0
+    i = int(round(math.atan2(y, x) / (2.0 * math.pi / 24.0))) % 24
+    return i
+
+
+def fm_overlay(v, seen, frames=60, w_dmg=1.0, w_zone=0.0, kinds=None,
+               dash0=False):
+    """Worst-case HP loss per candidate direction (24), from rollouts.
+    dash0=True: the candidate dashes along its own direction at frame 0
+    (X3c dash pricing - compare against the same direction without dash)."""
+    st = _fm_state(v, seen)
+    out = (ctypes.c_double * 24)()
+    fn = _fm_lib().fm_plan_dash if dash0 else _fm_lib().fm_plan
+    if kinds is None:
+        fn(ctypes.byref(st), 0, _FM_KINDS, 4, frames,
+           w_dmg, w_zone, out)
+    else:
+        ka = (ctypes.c_int * len(kinds))(*kinds)
+        fn(ctypes.byref(st), 0, ka, len(kinds), frames,
+           w_dmg, w_zone, out)
+    return list(out)
+
+
 class Vulture:
     """One instance per agent process. Persistent memory in a JSON file."""
 
     MEM_NAME = "vulture_memory.json"
 
-    def __init__(self, mem_path=None):
+    def __init__(self, mem_path=None, fm=None, fm_dash_base=None):
+        # per-instance FM switches (round 5): the module-level _FM_ON bound
+        # the planner to process-global env, which contaminated any bot
+        # constructed after a FM-forced one in the same worker. Vulture the
+        # apex keeps the env default (OFF); Middle (the synthesis flagship)
+        # constructs with fm=True - the planner is its structural edge.
+        self.fm_on = (os.environ.get("VULTURE_FM", "0") == "1"
+                      if fm is None else bool(fm))
+        self.fm_dash_base = (os.environ.get("VULTURE_FM_DASH_BASE", "0") == "1"
+                             if fm_dash_base is None else bool(fm_dash_base))
         self.mem_path = mem_path or os.environ.get(
             "VULTURE_MEM", os.path.join(AGENT_DIR, self.MEM_NAME))
         self.mem = {}
@@ -437,10 +688,14 @@ class Vulture:
             "my_mg_t": [], "dodge_acc": 0.0, "dodge_n": 0,
             "en_cmg_prev": 2.0, "en_csh_prev": 10.0, "en_cms_prev": 6.0,
             "closing_sum": 0.0, "d_hist": [],
+            "en_mg_my_cd": [],      # X3a: our cd_mg at each of their fires
         }
         self.weave_sign = 1.0
         self.weave_age = 0
         self._lcg = 0
+        self._fm_seen = {}          # shield (x,y) -> first frame seen (FM age)
+        self._fm_pen = None         # X3c: cached base rollout costs (24)
+        self._fm_dash = None        # X3c: cached frame-0-dash rollout costs
         self.last_mg_t = -9.0
         self.cf_until = -9.0        # crossfire window after a kill-shot missile
         self._ms_hold_until = 0.0   # death-spiral dash-hold latch
@@ -519,7 +774,13 @@ class Vulture:
 
         if p["en_cmg_prev"] < 1.9 and en["cd_mg"] > 1.9:
             p["en_mg_t"].append(t)
-        if p["en_csh_prev"] < 9.5 and en["cd_sh"] > 9.5:
+            # X3a archetype feature: OUR reload state at their fire moment.
+            # A window-timer fans only while our gun spends (harasser/joker
+            # identity); a spammer fans on cooldown regardless.
+            p["en_mg_my_cd"].append(me["cd_mg"])
+        if p["en_csh_prev"] < 1.8 and en["cd_sh"] > 1.8:
+            # Shield COOLDOWN is 2.0 s (ShieldAbility.cs) - the old 9.5 gate
+            # could never fire, so fence-cracker's en_sh stayed 0 forever.
             p["en_sh"] += 1
         if p["en_cms_prev"] < 5.5 and en["cd_ms"] > 5.5:
             p["en_ms"] += 1
@@ -1071,6 +1332,65 @@ class Vulture:
         scores = score(me, en, en["cd_mg"], en["hp"] / max(en.get("maxhp", 1000.0), 1.0),
                        bullets, missiles, obb, zhx, zhy, zone_active,
                        self.weave_sign, weave_w, approach_w, center_w)
+        # ---- FM rollout overlay (X2): true forward-model danger pricing ----
+        # Gate: their gun or a warhead can reach us inside the horizon, or we
+        # are at blend range; every other decision keeps the 5ms mean budget.
+        # (Forensics note: a tight gate (ms_inbound/dist<3) scored WORSE on
+        # the RR than the broad gate - the broad overlay also protects knife
+        # games.  Blend strength, not gate width, controls chaos-flip risk:
+        # 2.0 -> -4, 1.0 -> -1, 0.5 -> pending.  A/B saves hold at 0.5.)
+        # VULTURE_FM_DASH_BASE=1: dash pricing runs as a BASE wedge (movement
+        # overlay stays off) - the FM judges only the 3.75 u commitment, not
+        # the walking direction, so it cannot reorder knife candidates.
+        if ((self.fm_on or self.fm_dash_base) and not (desperate or kill)
+                and (en["cd_mg"] < 1.9 or ms_inbound or dist < 7.0)
+                and (self.pt["n"] % 2 == 0)):
+            try:
+                # X3a archetype-matched enemy policy: once >=3 of their fans
+                # have been observed, classify the fire timing.  A window-timer
+                # (fires land while OUR gun spends, >=60%) swaps the generic
+                # on-cooldown ensemble for the FM_POL_WINDOW policy - the
+                # rollout then reproduces their real firing rhythm instead of
+                # over-pricing our reload windows (X2 root cause).
+                kinds = None
+                f = self.pt["en_mg_my_cd"]
+                if len(f) >= 3:
+                    wfrac = sum(1 for c in f if c > 0.5) / len(f)
+                    if wfrac >= 0.6:
+                        kinds = (4,)
+                pen = fm_overlay(v, self._fm_seen, frames=60,
+                                 w_dmg=float(os.environ.get("VULTURE_FM_W", "1.0")),
+                                 kinds=kinds)
+                base = min(pen)
+                # X3a lethality veto: reordering knife-window candidates flips
+                # semi-overfit games (forensics: identical 2 losses with the
+                # generic AND the matched ensemble - the perturbation itself,
+                # not the model, was the cost).  So the overlay now stays
+                # SILENT unless the rollout shows a death-class danger gap
+                # (default 300 HP inside the horizon): the base heuristics
+                # keep command when they are adequate, the FM overrides only
+                # what they are structurally blind to (warhead lanes,
+                # point-blank crossfire, corner seal).  0 restores the
+                # pure-reordering overlay.
+                th = float(os.environ.get("VULTURE_FM_TH", "300"))
+                fw = float(os.environ.get("VULTURE_FM_BLEND", "0.5"))
+                if self.fm_on:
+                    for i in range(NDIR):
+                        scores[i] -= fw * max(0.0, pen[i] - base - th)
+                # X3c dash pricing: the same rollouts with a frame-0 dash,
+                # cached for the dash ladder below (veto a dash whose 3.75 u
+                # commitment lands in a warhead lane / corner / hull; endorse
+                # one the heuristics missed when the gun is spent anyway).
+                self._fm_pen = pen
+                self._fm_dash = None
+                if (me["cd_da"] <= 0 and not (desperate or kill) and
+                        os.environ.get("VULTURE_FM_DASH", "1") != "0"):
+                    self._fm_dash = fm_overlay(
+                        v, self._fm_seen, frames=60,
+                        w_dmg=float(os.environ.get("VULTURE_FM_W", "1.0")),
+                        kinds=kinds, dash0=True)
+            except Exception:
+                pass
         # bore-line shadow: when their muzzle lane is live, our candidates pay
         # for standing on their bore corridor (restricts their easy targets —
         # we simply refuse to be an easy target)
@@ -1440,6 +1760,24 @@ class Vulture:
             if os.environ.get("VULTURE_DBG"):
                 print(f"VDBG-CAMP t={t:.2f} d={dist:.2f} lead={lead:.0f} "
                       f"espd={espeed:.2f}", flush=True)
+            self.last_ms_t = t
+            return (movx, movy, aimx, aimy, mg, 1, sh, da)
+        # FENCE-CRACKER: vs a shield-spammer the picket eats every fan —
+        # traced turtle 328980572 t=28-37 (fresh-seed RR loss): knife range,
+        # +120 ledger lead, their shield re-cast on a ~1.2 s cycle absorbed
+        # 9 s of fans at 12 hp/s while the zone clock burned the lead away,
+        # and cd_ms sat 0.00 the whole time because every launch gate above
+        # requires being BEHIND.  The warhead IS the fence answer (direct
+        # 600 through it, or the blast kills the picket outright); this is
+        # ledger conversion, not desperation — it fires when AHEAD too.
+        # Self-blast guard: detonation lands on their hull or picket near
+        # face, so we stand off >= 3.0 (blast r 1.0 + hull margins).
+        if (self.pt["en_sh"] >= 2 and 3.0 <= dist <= 6.8
+                and me["cd_ms"] <= 1e-6 and not our_ms and _ms_gate
+                and any(o[6] == 1 for o in obb)):
+            if os.environ.get("VULTURE_DBG"):
+                print(f"VDBG-FENCE t={t:.2f} d={dist:.2f} lead={lead:.0f} "
+                      f"ensh={self.pt['en_sh']}", flush=True)
             self.last_ms_t = t
             return (movx, movy, aimx, aimy, mg, 1, sh, da)
         if pin is not None and me["cd_ms"] <= 1e-6 and not our_ms and \
@@ -2173,6 +2511,29 @@ class Vulture:
                 dash_branch = "spam"
 
         da = 0
+        # X3c FM dash VETO: the forward model prices this exact dash (frame-0
+        # dash rollout vs plain rollout along the same direction, worst-case
+        # over the enemy ensemble).  A large NEGATIVE gain = the 3.75 u
+        # commitment measurably worsens the 1 s horizon (warhead lane,
+        # corner seal, their hull) - drop the dash entirely, including the
+        # fallback scan (it would re-arm a neighbor of the same bad lane).
+        # kill-dash exempt: it buys i-frames against a resolved detonation,
+        # not a landing spot - the FM horizon cannot see that trade.
+        if dash_dir is not None:
+            # post-fan/dash-in exempt: forensically-built wedges (harasser
+            # 789925285, vice 789925285) - the FM horizon prices the exit
+            # lane as dangerous but the unblockable band we are leaving is
+            # strictly worse; the rollout cannot see the i-frame asymmetry.
+            _kdx = dash_branch in ("kill-dash", "post-fan", "dash-in")
+            if (self._fm_dash is not None and not _kdx and
+                    not (desperate or kill)):
+                i = _nearest_cand(dash_dir[0], dash_dir[1])
+                gain = self._fm_pen[i] - self._fm_dash[i]
+                if gain < -float(os.environ.get("VULTURE_FM_DASH_V", "250")):
+                    if os.environ.get("VULTURE_DBG"):
+                        print(f"VDBG-FMDV t={t:.2f} b={dash_branch} "
+                              f"gain={gain:.0f}", flush=True)
+                    dash_dir = None
         if dash_dir is not None:
             lx = mex + dash_dir[0] * DASH_DIST
             ly = mey + dash_dir[1] * DASH_DIST
@@ -2238,6 +2599,33 @@ class Vulture:
                       if dash_dir is not None else
                       f"VDBG2 t={t:6.2f} sh={sh}({sh_branch}) da=0(none)",
                       flush=True)
+
+        # X3c FM dash ENDORSE: the ladder gave no dash, the tube of i-frames
+        # is idle, the gun is spent anyway (mg=0 edge is free), and the FM
+        # says dashing along the commanded movement buys real worst-case HP
+        # (e.g. exiting a warhead lane the C score cannot see).  Landing must
+        # still pass the heuristic landing rules.
+        if (da == 0 and dash_dir is None and dash_ready and
+                self._fm_dash is not None and me["cd_da"] <= 0 and
+                me["cd_mg"] > 0.35 and not (desperate or kill) and
+                (abs(movx) > 0.1 or abs(movy) > 0.1) and
+                # dash-calendar guard: never spend the dash 0.6 s before
+                # their fan at knife range - the post-fan exit must own it
+                # (traced vice 789925285 t=39.93)
+                not (dist < 2.6 and en["cd_mg"] < 1.0)):
+            i = _nearest_cand(movx, movy)
+            gain = self._fm_pen[i] - self._fm_dash[i]
+            if gain > float(os.environ.get("VULTURE_FM_DASH_E", "250")):
+                lx2 = mex + movx * DASH_DIST
+                ly2 = mey + movy * DASH_DIST
+                if not _landing_bad(lx2, ly2, en, me["cd_mg"] <= 1e-6, dist,
+                                    desperate, kill, zhx, zhy, zone_active,
+                                    obb, mex, mey, lead, t):
+                    da = 1
+                    mg = 0
+                    dash_branch = "fm-endorse"
+                    if os.environ.get("VULTURE_DBG"):
+                        print(f"VDBG-FMDE t={t:.2f} gain={gain:.0f}", flush=True)
 
         # ARMING WALK execution: a pending pin-escape that was not fired
         # this decision (unarmed, or the ladder gave the dash to another
