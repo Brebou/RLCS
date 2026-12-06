@@ -1772,7 +1772,20 @@ class StrikerBot:
 class StonewallBot:
     """Defense-in-depth: cycles pickets toward us at alternating 45 deg
     offsets, chips ONLY via crossfire through the fence gaps, never leaves
-    the zone, never dashes (on purpose — no mobility heuristic)."""
+    the zone, never dashes (on purpose — no mobility heuristic).
+
+    Round-3 floor-lift (traced joker 862777806, 24/120 floor): the garrison
+    died two ways, both general.  (1) STATIC SILHOUETTE: converged to the
+    anchor and froze there 18 s — a fixed target any committer pre-aims.
+    (2) BREACH DEATH: once the enemy crossed inside the picket plane
+    (d<2.0) their fire spawns unblockable point-blank while our lane
+    discipline keeps single shots; at 220/32 the gun was cold and the
+    wall irrelevant.  Fixes are fortress-native, no mobility heuristic
+    added: the ramparts PATROL (slow 2.45 u/s walk, never a dash), the
+    garrison gives the BROADSIDE at the breach (fan at knife range beats
+    single-lane trades), and while the broadside reloads the line RETIRES
+    behind the wall (open distance past the 2.0 plane so the picket eats
+    their fans again)."""
     def _reset(self):
         self.tick = 0
         self.picket_t = -9.0
@@ -1788,6 +1801,12 @@ class StonewallBot:
         mv = (0.0, 0.0)
         if abs(me["x"]) > 2.0 or abs(me["y"]) > 1.5:
             mv = unit((-me["x"] * 0.3, -me["y"] * 0.3))
+        else:
+            # RAMPART PATROL: a frozen garrison is a pre-aimed target
+            # (traced joker 862777806: 18 s on (-1.63,-0.16)).  Slow walk
+            # on a lissajous beat, ~2.45 u/s — patrol, never a dash.
+            ph = v["t"] * 1.26
+            mv = (0.35 * np.cos(ph), 0.35 * np.sin(ph * 0.8))
         shld = ms = gun = 0
         # ANTI-AIR FIRST (traced vs rush 463270971: the t=0 picket burned
         # the shield cooldown and the picket branch early-returned BEFORE
@@ -1823,6 +1842,16 @@ class StonewallBot:
             # before it can reach the picket (muzzle 0.7, plane 2.0, hull
             # 0.419 -> true out to d<2.5), so the mute rule does not apply
             g = 1 if (me["cd_mg"] <= 1e-6 and d < 2.5) else 0
+            # BROADSIDE AT THE BREACH + RETIRE WHILE RELOADING: inside the
+            # plane their fire is unblockable, so the knife trade must be
+            # a fan, and while it reloads the line gives ground so their
+            # next fan crosses the picket plane again.
+            if d < 3.4:
+                if me["cd_mg"] <= 1e-6:
+                    g = 1
+                else:
+                    mv = unit((-u[0] - me["x"] * 0.4,
+                               -u[1] - me["y"] * 0.4))
             return act(mv, aim, g, 0, 1, 0)
         lt = min(d / BULLET_SPEED, 0.9)
         aim = unit((en["x"] + en["vx"] * lt - me["x"],
@@ -1850,6 +1879,14 @@ class StonewallBot:
         # the late AA fence + widened crossfire gap carry that case).
         if me["cd_mg"] <= 1e-6 and not blocked and d < 14.0:
             gun = 1
+        # main-flow breach clause: same broadside/retire contract as the
+        # picket branch — at knife range the fan is the wall's voice, and
+        # a reloading line yields ground back behind the picket plane.
+        if d < 3.4:
+            if me["cd_mg"] <= 1e-6:
+                gun = 1
+            else:
+                mv = unit((-u[0] - me["x"] * 0.4, -u[1] - me["y"] * 0.4))
         ZX = v["zone"]
         if abs(me["x"]) > ZX[0] - 1.2 or abs(me["y"]) > ZX[1] - 1.2:
             mv = unit((-me["x"], -me["y"]))
