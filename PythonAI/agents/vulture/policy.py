@@ -598,7 +598,13 @@ def _fm_state(v, seen):
             m.x, m.y, m.vx, m.vy = row[0], row[1], row[2], row[3]
             m.rot = math.atan2(m.vy, m.vx) if (m.vx or m.vy) else 0.0
             m.owner, m.alive, m.life = own, 1, 300
-            m.armed, m.travelled = 1, 2.0
+            # armed truth (engine-read Missile.cs): a round arms only after
+            # 1.0 u travelled; an UNARMED round that touches anything
+            # (hull, wall, fence) FIZZLES for zero damage - every defense
+            # spent on one is a spend against a dud.  Rows without the
+            # flag (legacy bridges) keep the old armed assumption.
+            m.armed = int(row[4]) if len(row) > 4 else 1
+            m.travelled = 2.0 if m.armed else 0.0
             nm += 1
     st.nm = nm
     nsh = 0
@@ -1693,6 +1699,58 @@ class Vulture:
                     scores[i] += 130.0      # tangential: slide around the end
                 else:
                     scores[i] += 220.0      # back-off: break the contact
+        # ZONE FLOOR: the engine bleeds 50 HP/s from the instant the hull's
+        # centre crosses the rect edge - the largest sustained rate in the
+        # game after a direct warhead, and it ignores every other argument.
+        # Weighted zone terms (claim, desperate re-entry) can be outvoted by
+        # band/dodge/retreat terms; near or outside the edge the candidate
+        # set is restricted to margin-restoring directions instead.  A live
+        # warhead cpa keeps precedence (its dodge owns the i-frames and the
+        # ladder already re-enters afterwards).
+        _zf_on = not os.environ.get("VULTURE_NO_ZONEFLOOR")
+        _ss_on = not os.environ.get("VULTURE_NO_SPLASH")
+        if zone_active and not ms_due and _zf_on:
+            _out_now = (max(abs(mex) - zhx, 0.0) + max(abs(mey) - zhy, 0.0))
+            if _out_now > -0.25:
+                _gain = []
+                for i in range(NDIR):
+                    _px = mex + CANDS[i][0] * SPEED * 0.5
+                    _py = mey + CANDS[i][1] * SPEED * 0.5
+                    _out = max(abs(_px) - zhx, 0.0) + max(abs(_py) - zhy, 0.0)
+                    _gain.append(_out_now - _out)
+                if max(_gain) > 0.05:
+                    for i in range(NDIR):
+                        if _gain[i] <= 0.0:
+                            scores[i] -= 1e9
+                # closed floor (zhx/zhy -> 0): nothing restores margin -
+                # pay by penetration depth so the fight happens over the
+                # arena centre, not in a corner (the 40 s+ race is won on
+                # position quality, not on who reached the wall first).
+                elif max(_gain) <= 0.0 and zhx < 1.0:
+                    for i in range(NDIR):
+                        _px = mex + CANDS[i][0] * SPEED * 0.5
+                        _py = mey + CANDS[i][1] * SPEED * 0.5
+                        scores[i] -= (abs(_px) + abs(_py)) * 120.0
+        # SPLASH STANDOFF: an armed warhead's blast is flat 400 within a
+        # 1.0 u trigger (engine: aoe collider + hull = ~1.4 reach) - a
+        # fence that eats the direct hit still detonates ON the lane, and
+        # candidates that end the step beside the detonation point pay the
+        # splash anyway.  Price the predicted detonation position.
+        for _mb in (missiles if _ss_on else []):
+            if len(_mb) > 4 and _mb[4] < 0.5:
+                continue          # unarmed rounds cannot detonate (fizzle on contact)
+            _md = math.hypot(_mb[0] - mex, _mb[1] - mey)
+            if _md > 6.0:
+                continue
+            _mt = min(_md / MISSILE_SPEED, 0.5)
+            _mx = _mb[0] + _mb[2] * _mt
+            _my = _mb[1] + _mb[3] * _mt
+            for i in range(NDIR):
+                _px = mex + CANDS[i][0] * SPEED * 0.5
+                _py = mey + CANDS[i][1] * SPEED * 0.5
+                _d2 = (_px - _mx) ** 2 + (_py - _my) ** 2
+                if _d2 < 1.5 ** 2:
+                    scores[i] -= (1.5 - math.sqrt(_d2)) * 400.0
         best = max(range(NDIR), key=lambda i: scores[i])
         movx, movy = CANDS[best]
         self._pin_cmd = (movx, movy)
@@ -2077,9 +2135,13 @@ class Vulture:
                      espeed >= 6.0 and d_trend > -0.6 and
                      not (kill or desperate)) and \
                 not _br_hold and \
-                (aimx * ux + aimy * uy) > \
-                (0.80 if (dist < 2.0 and (kill or bleed_race_ours))
-                 else self.mg_align) and espeed < 24.0:
+                espeed < 24.0 and (
+                    (aimx * ux + aimy * uy) >
+                    (0.80 if (dist < 2.0 and (kill or bleed_race_ours))
+                     else self.mg_align)):
+                # CHANNEL TRIGGER note (A/B'd out vs a hard dodger: extra
+                # fans at a 0.62 aim-channel land ~0 and starve the shoot-
+                # down stream of its reload window - traced mva2 777 block).
             # reload-race gate (point-blank): inside the band an even
             # 60/60 fan exchange is a pure coin flip on the next reload —
             # and an even trade signed at equal HP loses mathematically
@@ -2341,11 +2403,47 @@ class Vulture:
                 # 25.75, 600 direct at 25.80).  Trigger inside the window
                 # so the immunity COVERS the detonation; earlier tt is the
                 # fence's job (it is already up from the ms_cpa<1.2 branch).
+                # I-FRAME HONESTY + ARMED TRUTH (engine-read Missile.cs;
+                # traced 780736051): the immune window is 0.15 s, so a dash
+                # fired at linear tt > ~0.22 expires BEFORE the real
+                # detonation - a 2.4 rad/s guided round simply re-steers
+                # onto our live spot after it, and the dash that should
+                # have covered the dive is gone (traced: kill-dash at
+                # tt=0.41 with our own picket just raised, i-frame out
+                # 0.25 s pre-blast, 400 splash anyway; and a second dash
+                # on a round that was still UNARMED at 1.46 u - contact
+                # with an unarmed round is a zero-damage fizzle, so that
+                # dash armed the dud and burned the i-frame the armed
+                # dive needed 0.4 s later).  Fire only on contact-imminent
+                # reach (any round - an i-frame through the arm/fizzle
+                # race is safe either way) or an ARMED round whose linear
+                # tt the immunity truly covers - near-straight rounds only
+                # (curv < 1.0 keeps linear tt honest, the documented
+                # ms_curv doctrine, here finally wired); benders must be
+                # inside the plane radius where the picket cannot save us.
+                _reach = 0.90 + 0.07 * min(ms_rad, 13.0)
+                _armed_n = sum(1 for mb in missiles
+                               if len(mb) > 4 and mb[4] >= 0.5)
+                # STRICT ARMED GATE: only an ARMED round earns the dash.
+                # An unarmed round cannot hurt us on contact (it fizzles),
+                # its first observation reads curv=0 ('straight') and its
+                # reach-read fires the dash one to two decisions before the
+                # real armed dive - the spent i-frame (cd 0.7) is exactly
+                # what the dive needs (traced 780736051: dash on the
+                # unarmed frame at 2.93, armed contact at 3.47 with
+                # cd_da 0.2 - 600 direct; hold instead and the kill-dash
+                # fires at 3.33-3.40 with the immunity covering it).
+                _kd_fire = bool(_armed_n) and \
+                    (ms_dist < _reach or
+                     (ms_cpa[0] <= 0.22 and
+                      (ms_curv < 1.0 or ms_dist < 1.6)))
                 best_mb, best_dd = None, 9.9
-                for mb in missiles:
-                    tt, dd = self._cpa(mb[0], mb[1], mb[2], mb[3], mex, mey)
-                    if dd < best_dd:
-                        best_dd, best_mb = dd, mb
+                if _kd_fire:
+                    for mb in missiles:
+                        tt, dd = self._cpa(mb[0], mb[1], mb[2], mb[3],
+                                           mex, mey)
+                        if dd < best_dd:
+                            best_dd, best_mb = dd, mb
                 if best_mb is not None:
                     vs = math.hypot(best_mb[2], best_mb[3]) or 1.0
                     p1 = (-best_mb[3] / vs, best_mb[2] / vs)
@@ -2362,7 +2460,8 @@ class Vulture:
                     print(f"VDBG-K t={t:6.2f} msd={ms_dist:.2f} "
                           f"cpa=({ms_cpa[0]:.2f},{ms_cpa[1]:.2f}) "
                           f"curv={ms_curv:.1f} conv={ms_conv} tti={ms_tti:.2f} "
-                          f"rad={ms_rad:.1f} radd={ms_rad_d:.2f}",
+                          f"rad={ms_rad:.1f} radd={ms_rad_d:.2f} "
+                          f"fire={int(bool(best_mb))}",
                           flush=True)
             elif (min_cpa[0] < 1.0 and min_cpa[1] < 0.55) or \
                     ((not ms_inbound or ms_cpa[1] > 0.9) and
