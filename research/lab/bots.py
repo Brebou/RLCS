@@ -387,7 +387,28 @@ class GhostBot:
             missile = me["cd_ms"] <= 1e-6 and clear and d > 3.6
         zx, zy = v["zone"]
         if v["t"] > 12 and (abs(me["x"]) > zx - 2 or abs(me["y"]) > zy - 2):
-            m = (-u[0] * 0.4, -u[1] * 0.4)
+            # ROUND-4 fix (corner-bleed death, dummy 17954285 T: the old
+            # escape -u pointed AWAY from the enemy = into the top-left
+            # corner; the border stopped the hull at (-13.3, 7.3) and the
+            # ghost bled 97->0 frozen while the zone closed).  A ghost
+            # escapes by its legs, along the violated axis, inward.
+            ox = abs(me["x"]) > zx - 2
+            oy = abs(me["y"]) > zy - 2
+            ix = -1.0 if me["x"] > 0 else 1.0
+            iy = -1.0 if me["y"] > 0 else 1.0
+            if ox and oy:
+                m = (ix, iy)
+            elif oy:
+                m = (perp[0] * 0.6 * self.orbit_sign, iy)
+            else:
+                m = (ix, perp[1] * 0.6 * self.orbit_sign)
+            m = unit(m)
+            # deep-bleed dash: spend the legs on the re-entry, never
+            # grind a wall corner (inward = away from the wall, so the
+            # dash collision rule cannot re-pin us)
+            if me["cd_da"] <= 1e-6 and (abs(me["x"]) > zx + 1.0
+                                        or abs(me["y"]) > zy + 1.0):
+                dash = 1
         return act(unit(m), aim, fire, missile, 0, dash)
 
 
