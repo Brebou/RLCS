@@ -693,3 +693,104 @@ void fm_get_dbg(int* kind, double* x, double* y, int* owner)
 {
     *kind = fm_dbg_kind; *x = fm_dbg_x; *y = fm_dbg_y; *owner = fm_dbg_owner;
 }
+
+/* ================= X2: candidate-evaluator rollout planner =================
+ * For each of the 24 candidate directions, roll the FM forward `frames`
+ * frames against an ensemble of open-loop enemy policies (drift / orbit x2 /
+ * retreat, all of them fanning and missiling the moment their cooldowns allow,
+ * aiming at our predicted position).  Cost = HP lost along the way (zone
+ * bleed included by the FM itself) plus an optional per-frame zone-pressure
+ * term.  Out: worst-case cost per direction (max over policies).
+ * The enemy's buttons are computed at every decision frame from its live FM
+ * state, so its fans/warheads interleave with ours exactly as in the engine.
+ */
+
+enum { FM_POL_DRIFT = 0, FM_POL_ORBIT_CCW = 1, FM_POL_ORBIT_CW = 2, FM_POL_APPROACH = 3 };
+
+static void pol_act(const FMState* s, int en, int me, int kind, FMAct* a)
+{
+    const FMTank* e = &s->tank[en];
+    const FMTank* m = &s->tank[me];
+    double dx = m->x - e->x, dy = m->y - e->y;
+    double d = sqrt(dx * dx + dy * dy);
+    if (d < 1e-6) { dx = 1.0; dy = 0.0; d = 1.0; }
+    double ux = dx / d, uy = dy / d;
+    double mx, my;
+    double sp = sqrt(e->vx * e->vx + e->vy * e->vy);
+    switch (kind) {
+        case FM_POL_ORBIT_CCW: mx = -uy; my = ux; break;
+        case FM_POL_ORBIT_CW:  mx = uy; my = -ux; break;
+        case FM_POL_APPROACH:  mx = ux; my = uy; break;
+        default:               /* drift: keep moving, else close on us */
+            if (sp > 1.0) { mx = e->vx / sp; my = e->vy / sp; }
+            else          { mx = -ux; my = -uy; }
+            break;
+    }
+    double tx = m->x + m->vx * 0.3 - e->x;
+    double ty = m->y + m->vy * 0.3 - e->y;
+    double tn = sqrt(tx * tx + ty * ty);
+    double ax, ay;
+    if (tn > 1e-6) { ax = tx / tn; ay = ty / tn; }
+    else           { ax = -ux; ay = -uy; }
+    a->mx = mx; a->my = my; a->ax = ax; a->ay = ay;
+    a->mg = (e->cd_mg == 0);
+    a->ms = (e->cd_ms == 0);
+    a->sh = 0; a->da = 0;
+}
+
+#define FM_PLAN_DIRS 24
+
+void fm_plan(const FMState* s0, int me, const int* kinds, int n_pol, int frames,
+             double w_dmg, double w_zone, double* out)
+{
+    int en = 1 - me;
+    const FMTank* M = &s0->tank[me];
+    const FMTank* E = &s0->tank[en];
+    if (n_pol <= 0) { for (int d = 0; d < FM_PLAN_DIRS; d++) out[d] = 0.0; return; }
+    for (int d = 0; d < FM_PLAN_DIRS; d++) {
+        double ang = 2.0 * M_PI * d / FM_PLAN_DIRS;
+        FMAct mine;
+        mine.mx = cos(ang); mine.my = sin(ang);
+        mine.ax = 1.0; mine.ay = 0.0;
+        mine.mg = 0; mine.ms = 0; mine.sh = 0; mine.da = 0;
+        double worst = -1e30;
+        for (int p = 0; p < n_pol; p++) {
+            FMState s = *s0;
+            FMAct ea;
+            double cost = 0.0;
+            for (int f = 0; f < frames && !s.over; f++) {
+                pol_act(&s, en, me, kinds[p], &ea);
+                /* my candidate fights back exactly like the enemy ensemble:
+                   re-aim each decision frame, fan + warhead on cooldown.
+                   Without this the rollout prices every close candidate as
+                   suicide (we eat a full second of fire while returning
+                   none) and the overlay degenerates into permanent kiting. */
+                if (f % 4 == 0) {
+                    const FMTank* M2 = &s.tank[me];
+                    const FMTank* E2 = &s.tank[en];
+                    double tx = E2->x + E2->vx * 0.3 - M2->x;
+                    double ty = E2->y + E2->vy * 0.3 - M2->y;
+                    double tn = sqrt(tx * tx + ty * ty);
+                    if (tn > 1e-6) { mine.ax = tx / tn; mine.ay = ty / tn; }
+                    mine.mg = (M2->cd_mg == 0);
+                    mine.ms = (M2->cd_ms == 0);
+                }
+                double hp0 = s.tank[me].hp;
+                if (me == 0) fm_step(&s, &mine, &ea);
+                else         fm_step(&s, &ea, &mine);
+                double dmg = hp0 - s.tank[me].hp;
+                if (dmg > 0.0) cost += dmg * w_dmg;
+                /* net ledger: damage we deal inside the horizon discounts the
+                   danger (an HP lead converts to zone/doctrine advantage) */
+                if (s.tank[en].hp < E->hp)
+                    cost -= (E->hp - s.tank[en].hp) * w_dmg * 0.5;
+                if (w_zone > 0.0 &&
+                    (fabs(s.tank[me].x) > s.zx || fabs(s.tank[me].y) > s.zy))
+                    cost += w_zone;
+            }
+            if (s.tank[me].dead) cost += 1e6;   /* dying inside the horizon */
+            if (cost > worst) worst = cost;
+        }
+        out[d] = worst;
+    }
+}
