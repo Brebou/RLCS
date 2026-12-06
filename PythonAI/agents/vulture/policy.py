@@ -731,7 +731,9 @@ class Vulture:
             # A window-timer fans only while our gun spends (harasser/joker
             # identity); a spammer fans on cooldown regardless.
             p["en_mg_my_cd"].append(me["cd_mg"])
-        if p["en_csh_prev"] < 9.5 and en["cd_sh"] > 9.5:
+        if p["en_csh_prev"] < 1.8 and en["cd_sh"] > 1.8:
+            # Shield COOLDOWN is 2.0 s (ShieldAbility.cs) - the old 9.5 gate
+            # could never fire, so fence-cracker's en_sh stayed 0 forever.
             p["en_sh"] += 1
         if p["en_cms_prev"] < 5.5 and en["cd_ms"] > 5.5:
             p["en_ms"] += 1
@@ -1695,6 +1697,24 @@ class Vulture:
             if os.environ.get("VULTURE_DBG"):
                 print(f"VDBG-CAMP t={t:.2f} d={dist:.2f} lead={lead:.0f} "
                       f"espd={espeed:.2f}", flush=True)
+            self.last_ms_t = t
+            return (movx, movy, aimx, aimy, mg, 1, sh, da)
+        # FENCE-CRACKER: vs a shield-spammer the picket eats every fan —
+        # traced turtle 328980572 t=28-37 (fresh-seed RR loss): knife range,
+        # +120 ledger lead, their shield re-cast on a ~1.2 s cycle absorbed
+        # 9 s of fans at 12 hp/s while the zone clock burned the lead away,
+        # and cd_ms sat 0.00 the whole time because every launch gate above
+        # requires being BEHIND.  The warhead IS the fence answer (direct
+        # 600 through it, or the blast kills the picket outright); this is
+        # ledger conversion, not desperation — it fires when AHEAD too.
+        # Self-blast guard: detonation lands on their hull or picket near
+        # face, so we stand off >= 3.0 (blast r 1.0 + hull margins).
+        if (self.pt["en_sh"] >= 2 and 3.0 <= dist <= 6.8
+                and me["cd_ms"] <= 1e-6 and not our_ms and _ms_gate
+                and any(o[6] == 1 for o in obb)):
+            if os.environ.get("VULTURE_DBG"):
+                print(f"VDBG-FENCE t={t:.2f} d={dist:.2f} lead={lead:.0f} "
+                      f"ensh={self.pt['en_sh']}", flush=True)
             self.last_ms_t = t
             return (movx, movy, aimx, aimy, mg, 1, sh, da)
         if pin is not None and me["cd_ms"] <= 1e-6 and not our_ms and \
