@@ -1985,10 +1985,28 @@ class Vulture:
             s_aim = (en["ax"], en["ay"])
 
         sh = 0
+        # FENCE DISCIPLINE (spawn census, 3 seeds vs mva_2: warhead-fence
+        # was 22/35 picket spawns, 16 of them with our gun LOADED; MG census
+        # same seeds: 578 gun-ready aligned in-range decisions, the fan-lane
+        # blocker was a SHIELD in 87% - own picket alone 186, both 312,
+        # enemy alone 2).  A picket lives 10 s; the visible round it answers
+        # lives ~1.5 s.  Met with a fence while our gun is loaded, the
+        # picket keeps taxing the muzzle lane long after the round is gone
+        # (7.3 such pickets/match ~ 73 picket-seconds of self-mute).  The
+        # loaded-gun answers are the fan (shoot-down detonates the round at
+        # >2.2 u) and the dash (i-frames on the final dive); the fence is
+        # the reload-time answer.  Class principle, opponent-agnostic:
+        # match the defense's cost to the threat's duration.
+        if sh_branch == "warhead-fence" and not (ms_due or me["cd_mg"] > 0.9):
+            shield_wanted = False
         if shield_wanted and me["cd_sh"] <= 1e-6:
             sh = 1
             aimx, aimy = s_aim
             mg = 0        # a fresh fence would self-mute our own fan
+            if os.environ.get("VULTURE_MGCENSUS"):
+                print(f"VDBG3 t={t:.2f} shSPAWN br={sh_branch} d={dist:.2f} "
+                      f"mymg={me['cd_mg']:.2f} enmg={en['cd_mg']:.2f} "
+                      f"enms={en['cd_ms']:.2f}", flush=True)
 
         # ---------------- MG ----------------
         mg = 0
@@ -2024,8 +2042,11 @@ class Vulture:
             _br_hold = (t - self._brh_t0) < 0.40
         else:
             self._brh_t0 = None
-        if missiles and me["cd_mg"] <= 1e-6 and not our_ms and \
-                me["cd_sh"] > 1e-6 and sh == 0:
+        if missiles and me["cd_mg"] <= 1e-6 and not our_ms and sh == 0:
+            # (fence-first used to gate this on cd_sh>0; under fence
+            # discipline the loaded-gun shoot-down IS the first answer
+            # when the fence is withheld, so only a fence fired this tick
+            # keeps the gun holstered)
             best_sc = -1e18
             for mb in missiles:
                 md = math.hypot(mb[0] - mex, mb[1] - mey)
@@ -2173,8 +2194,8 @@ class Vulture:
             mg = 1
             self.last_mg_t = t
             self.pt["my_mg_t"].append(t)
-        if os.environ.get("VULTURE_DBG") and dist < 3.5 and \
-                me["cd_mg"] <= 1e-6 and mg == 0 and sh == 0:
+        if me["cd_mg"] <= 1e-6 and mg == 0 and sh == 0 and \
+                os.environ.get("VULTURE_MGCENSUS"):
             _adot = aimx * ux + aimy * uy
             _g1 = bool(fan_clear or dist < 1.3 or
                        (dist < 2.3 and en["cd_mg"] > 1.5))
@@ -2183,10 +2204,16 @@ class Vulture:
                                      (lead > -170.0 or bleeds)))
             _hold = bool(bleed_race_ours and dist >= 1.6 and
                          en["cd_da"] <= 0.12)
+            _brk = bool(2.3 <= dist < 4.0 and en["cd_mg"] <= 0.35 and
+                        espeed >= 6.0 and d_trend > -0.6 and
+                        not (kill or desperate))
+            _ns_en = sum(1 for o in obb if o[6] == 1.0)
+            _ns_my = sum(1 for o in obb if o[6] == 2.0)
             print(f"VDBG3 t={t:.2f} mgBLK d={dist:.2f} g1={int(_g1)} "
-                  f"g2={int(_g2)} hold={int(_hold)} adot={_adot:.3f} "
+                  f"g2={int(_g2)} hold={int(_hold)} brk={int(_brk)} "
+                  f"adot={_adot:.3f} "
                   f"espd={espeed:.1f} lead={lead:.0f} bro={bleed_race_ours:d} "
-                  f"enmg={en['cd_mg']:.2f}", flush=True)
+                  f"enmg={en['cd_mg']:.2f} sh={_ns_my}/{_ns_en}", flush=True)
 
         # ---------------- dash doctrine ----------------
         dash_dir = None
@@ -2497,9 +2524,10 @@ class Vulture:
                 if not _tube_hot:
                     dash_dir = CANDS[best_e]
                     dash_branch = "evade"
-            elif (dist < 2.6 and en["cd_mg"] <= 0.12 and
+            elif ((dist < 2.6 or (dist < 3.3 and en["cd_da"] <= 0.05)) and
+                  en["cd_mg"] <= 0.12 and
                   min_cpa[0] > 1.2 and not ms_inbound and
-                  not en_ms_fresh and not ms_hold and not ms_due and
+                  not ms_hold and not ms_due and
                   not (kill or desperate) and
                   not (post40 and lead < 0.0) and
                   not (_en_holding and dist > 1.9)):
@@ -2518,6 +2546,18 @@ class Vulture:
                 # band.  Held only out of the post-40 death race: there a
                 # behind-and-bleeding tank wants variance, not patience
                 # (the 1045897814 forced-fire deathlock stays armed).
+                # DIVE-RAID REACH (traced mva_2 324633725 t=30.13-30.33):
+                # hot gun + LOADED dash means the point-blank burst starts
+                # from up to dive range (2.78 -> 0.57 in one step, 480
+                # landed while our dash idled in hand); at that range the
+                # bullets arrive inside one decision interval, so the
+                # dodge must be bought BEFORE the dive, not after.  The
+                # old en_ms_fresh veto (their tube merely WARM) is what
+                # disarmed the preempt there - their warhead launch 0.4 s
+                # earlier froze our ladder through the raid without the
+                # round ever threatening (cpa wide, no converge); the
+                # veto now reads the round itself (ms_inbound/due/hold),
+                # not the reload line.
                 best_e, best_s = -1, -1e18
                 for i in range(NDIR):
                     lx = mex + CANDS[i][0] * DASH_DIST
@@ -2558,8 +2598,8 @@ class Vulture:
                 if math.hypot(L[0] - mex, L[1] - mey) <= DASH_DIST + 0.3:
                     dash_dir = self._unit(L[0] - mex, L[1] - mey)
                     dash_branch = "dash-in"
-            elif t - self.last_mg_t < 0.75 and dist < 1.7 and \
-                    (not ms_due and not en_ms_fresh and not en_ms_soon
+            elif t - self.last_mg_t < 0.75 and dist < 2.4 and \
+                    (not ms_due and not en_ms_soon and not ms_inbound
                      or (min_cpa[0] < 1.4 and not ms_hold)):
                 # post-fan disengage: the band visit exists to fire the
                 # point-blank fan — the instant it spends, exit before
