@@ -755,11 +755,17 @@ static void pol_act(const FMState* s, int en, int me, int kind, FMAct* a)
 
 #define FM_PLAN_DIRS 24
 
-void fm_plan(const FMState* s0, int me, const int* kinds, int n_pol, int frames,
-             double w_dmg, double w_zone, double* out)
+/* X3c: dash0 = candidate initiates a dash along its own direction at the
+ * first frame of the horizon (engine rule: dash rides the movement input,
+ * 9 immune frames, 3.75 u, collides with Tank+Wall).  Comparing
+ * fm_plan vs fm_plan_dash per direction prices the dash ladder with the
+ * forward model: endorse when dashing buys worst-case HP, veto when the
+ * 3.75 u commitment lands in a warhead lane / corner / their hull. */
+static void plan_core(const FMState* s0, int me, const int* kinds, int n_pol,
+                      int frames, double w_dmg, double w_zone, int dash0,
+                      double* out)
 {
     int en = 1 - me;
-    const FMTank* M = &s0->tank[me];
     const FMTank* E = &s0->tank[en];
     if (n_pol <= 0) { for (int d = 0; d < FM_PLAN_DIRS; d++) out[d] = 0.0; return; }
     for (int d = 0; d < FM_PLAN_DIRS; d++) {
@@ -790,6 +796,7 @@ void fm_plan(const FMState* s0, int me, const int* kinds, int n_pol, int frames,
                     mine.mg = (M2->cd_mg == 0);
                     mine.ms = (M2->cd_ms == 0);
                 }
+                mine.da = (dash0 && f == 0 && s.tank[me].cd_da == 0);
                 double hp0 = s.tank[me].hp;
                 if (me == 0) fm_step(&s, &mine, &ea);
                 else         fm_step(&s, &ea, &mine);
@@ -808,4 +815,16 @@ void fm_plan(const FMState* s0, int me, const int* kinds, int n_pol, int frames,
         }
         out[d] = worst;
     }
+}
+
+void fm_plan(const FMState* s0, int me, const int* kinds, int n_pol, int frames,
+             double w_dmg, double w_zone, double* out)
+{
+    plan_core(s0, me, kinds, n_pol, frames, w_dmg, w_zone, 0, out);
+}
+
+void fm_plan_dash(const FMState* s0, int me, const int* kinds, int n_pol,
+                  int frames, double w_dmg, double w_zone, double* out)
+{
+    plan_core(s0, me, kinds, n_pol, frames, w_dmg, w_zone, 1, out);
 }

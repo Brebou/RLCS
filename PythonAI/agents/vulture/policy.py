@@ -508,6 +508,7 @@ def _fm_lib():
                                 ctypes.POINTER(ctypes.c_int), ctypes.c_int,
                                 ctypes.c_int, ctypes.c_double, ctypes.c_double,
                                 ctypes.POINTER(ctypes.c_double)]
+        lib.fm_plan_dash.argtypes = lib.fm_plan.argtypes
         lib.fm_reset.argtypes = [ctypes.POINTER(_FMStateC)]
         lib.fm_set_walls.argtypes = [ctypes.POINTER(_FMStateC),
                                      ctypes.POINTER(ctypes.c_double), ctypes.c_int]
@@ -608,17 +609,29 @@ _FM_KINDS = (ctypes.c_int * 4)(0, 1, 2, 3)   # drift, orbit+, orbit-, approach
 _FM_KINDS_WINDOW = (ctypes.c_int * 1)(4)     # X3a: matched window-timer
 
 
-def fm_overlay(v, seen, frames=60, w_dmg=1.0, w_zone=0.0, kinds=None):
-    """Worst-case HP loss per candidate direction (24), from rollouts."""
+def _nearest_cand(x, y):
+    """Index of the 24-direction candidate closest to a unit vector."""
+    if x == 0.0 and y == 0.0:
+        return 0
+    i = int(round(math.atan2(y, x) / (2.0 * math.pi / 24.0))) % 24
+    return i
+
+
+def fm_overlay(v, seen, frames=60, w_dmg=1.0, w_zone=0.0, kinds=None,
+               dash0=False):
+    """Worst-case HP loss per candidate direction (24), from rollouts.
+    dash0=True: the candidate dashes along its own direction at frame 0
+    (X3c dash pricing - compare against the same direction without dash)."""
     st = _fm_state(v, seen)
     out = (ctypes.c_double * 24)()
+    fn = _fm_lib().fm_plan_dash if dash0 else _fm_lib().fm_plan
     if kinds is None:
-        _fm_lib().fm_plan(ctypes.byref(st), 0, _FM_KINDS, 4, frames,
-                          w_dmg, w_zone, out)
+        fn(ctypes.byref(st), 0, _FM_KINDS, 4, frames,
+           w_dmg, w_zone, out)
     else:
         ka = (ctypes.c_int * len(kinds))(*kinds)
-        _fm_lib().fm_plan(ctypes.byref(st), 0, ka, len(kinds), frames,
-                          w_dmg, w_zone, out)
+        fn(ctypes.byref(st), 0, ka, len(kinds), frames,
+           w_dmg, w_zone, out)
     return list(out)
 
 
@@ -649,6 +662,8 @@ class Vulture:
         self.weave_age = 0
         self._lcg = 0
         self._fm_seen = {}          # shield (x,y) -> first frame seen (FM age)
+        self._fm_pen = None         # X3c: cached base rollout costs (24)
+        self._fm_dash = None        # X3c: cached frame-0-dash rollout costs
         self.last_mg_t = -9.0
         self.cf_until = -9.0        # crossfire window after a kill-shot missile
         self._ms_hold_until = 0.0   # death-spiral dash-hold latch
@@ -1292,7 +1307,11 @@ class Vulture:
         # the RR than the broad gate - the broad overlay also protects knife
         # games.  Blend strength, not gate width, controls chaos-flip risk:
         # 2.0 -> -4, 1.0 -> -1, 0.5 -> pending.  A/B saves hold at 0.5.)
-        if (_FM_ON and not (desperate or kill)
+        # VULTURE_FM_DASH_BASE=1: dash pricing runs as a BASE wedge (movement
+        # overlay stays off) - the FM judges only the 3.75 u commitment, not
+        # the walking direction, so it cannot reorder knife candidates.
+        _fm_db = os.environ.get("VULTURE_FM_DASH_BASE", "0") == "1"
+        if ((_FM_ON or _fm_db) and not (desperate or kill)
                 and (en["cd_mg"] < 1.9 or ms_inbound or dist < 7.0)
                 and (self.pt["n"] % 2 == 0)):
             try:
@@ -1324,8 +1343,21 @@ class Vulture:
                 # pure-reordering overlay.
                 th = float(os.environ.get("VULTURE_FM_TH", "300"))
                 fw = float(os.environ.get("VULTURE_FM_BLEND", "0.5"))
-                for i in range(NDIR):
-                    scores[i] -= fw * max(0.0, pen[i] - base - th)
+                if _FM_ON:
+                    for i in range(NDIR):
+                        scores[i] -= fw * max(0.0, pen[i] - base - th)
+                # X3c dash pricing: the same rollouts with a frame-0 dash,
+                # cached for the dash ladder below (veto a dash whose 3.75 u
+                # commitment lands in a warhead lane / corner / hull; endorse
+                # one the heuristics missed when the gun is spent anyway).
+                self._fm_pen = pen
+                self._fm_dash = None
+                if (me["cd_da"] <= 0 and not (desperate or kill) and
+                        os.environ.get("VULTURE_FM_DASH", "1") != "0"):
+                    self._fm_dash = fm_overlay(
+                        v, self._fm_seen, frames=60,
+                        w_dmg=float(os.environ.get("VULTURE_FM_W", "1.0")),
+                        kinds=kinds, dash0=True)
             except Exception:
                 pass
         # bore-line shadow: when their muzzle lane is live, our candidates pay
@@ -2448,6 +2480,29 @@ class Vulture:
                 dash_branch = "spam"
 
         da = 0
+        # X3c FM dash VETO: the forward model prices this exact dash (frame-0
+        # dash rollout vs plain rollout along the same direction, worst-case
+        # over the enemy ensemble).  A large NEGATIVE gain = the 3.75 u
+        # commitment measurably worsens the 1 s horizon (warhead lane,
+        # corner seal, their hull) - drop the dash entirely, including the
+        # fallback scan (it would re-arm a neighbor of the same bad lane).
+        # kill-dash exempt: it buys i-frames against a resolved detonation,
+        # not a landing spot - the FM horizon cannot see that trade.
+        if dash_dir is not None:
+            # post-fan/dash-in exempt: forensically-built wedges (harasser
+            # 789925285, vice 789925285) - the FM horizon prices the exit
+            # lane as dangerous but the unblockable band we are leaving is
+            # strictly worse; the rollout cannot see the i-frame asymmetry.
+            _kdx = dash_branch in ("kill-dash", "post-fan", "dash-in")
+            if (self._fm_dash is not None and not _kdx and
+                    not (desperate or kill)):
+                i = _nearest_cand(dash_dir[0], dash_dir[1])
+                gain = self._fm_pen[i] - self._fm_dash[i]
+                if gain < -float(os.environ.get("VULTURE_FM_DASH_V", "250")):
+                    if os.environ.get("VULTURE_DBG"):
+                        print(f"VDBG-FMDV t={t:.2f} b={dash_branch} "
+                              f"gain={gain:.0f}", flush=True)
+                    dash_dir = None
         if dash_dir is not None:
             lx = mex + dash_dir[0] * DASH_DIST
             ly = mey + dash_dir[1] * DASH_DIST
@@ -2513,6 +2568,33 @@ class Vulture:
                       if dash_dir is not None else
                       f"VDBG2 t={t:6.2f} sh={sh}({sh_branch}) da=0(none)",
                       flush=True)
+
+        # X3c FM dash ENDORSE: the ladder gave no dash, the tube of i-frames
+        # is idle, the gun is spent anyway (mg=0 edge is free), and the FM
+        # says dashing along the commanded movement buys real worst-case HP
+        # (e.g. exiting a warhead lane the C score cannot see).  Landing must
+        # still pass the heuristic landing rules.
+        if (da == 0 and dash_dir is None and dash_ready and
+                self._fm_dash is not None and me["cd_da"] <= 0 and
+                me["cd_mg"] > 0.35 and not (desperate or kill) and
+                (abs(movx) > 0.1 or abs(movy) > 0.1) and
+                # dash-calendar guard: never spend the dash 0.6 s before
+                # their fan at knife range - the post-fan exit must own it
+                # (traced vice 789925285 t=39.93)
+                not (dist < 2.6 and en["cd_mg"] < 1.0)):
+            i = _nearest_cand(movx, movy)
+            gain = self._fm_pen[i] - self._fm_dash[i]
+            if gain > float(os.environ.get("VULTURE_FM_DASH_E", "250")):
+                lx2 = mex + movx * DASH_DIST
+                ly2 = mey + movy * DASH_DIST
+                if not _landing_bad(lx2, ly2, en, me["cd_mg"] <= 1e-6, dist,
+                                    desperate, kill, zhx, zhy, zone_active,
+                                    obb, mex, mey, lead, t):
+                    da = 1
+                    mg = 0
+                    dash_branch = "fm-endorse"
+                    if os.environ.get("VULTURE_DBG"):
+                        print(f"VDBG-FMDE t={t:.2f} gain={gain:.0f}", flush=True)
 
         # ARMING WALK execution: a pending pin-escape that was not fired
         # this decision (unarmed, or the ladder gave the dash to another
