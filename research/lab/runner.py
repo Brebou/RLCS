@@ -55,6 +55,15 @@ def play_match(seed, side_right, botA, botB, max_steps=1150):
     global _BOX
     if _BOX is None:
         _BOX = _ClientBox()
+    # per-match bot reset: the worker pool caches instances, so persistent
+    # state (fire histograms, spray rng, posture counters) leaked across
+    # games and a seed's verdict depended on worker scheduling (measured:
+    # 2 W/L flips in 8 replayed seeds).  Bots exposing reset_match rewind
+    # to fresh-instance state; same seed = same match again.
+    for _b in (botA, botB):
+        _r = getattr(_b, "reset_match", None)
+        if callable(_r):
+            _r()
     for attempt in range(3):
         try:
             c = _BOX.get()

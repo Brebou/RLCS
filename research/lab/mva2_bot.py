@@ -2,6 +2,7 @@
 reference (research/lab/opponents/mva2_agent.py). The opponent file is stored
 verbatim and never edited; all bridging happens here."""
 import os
+import random
 import sys
 import types
 
@@ -91,6 +92,14 @@ class Mva2Bot:
 
     def __init__(self):
         self.agent = ParticipantAgent()
+
+    def reset_match(self):
+        # per-match determinism: the pool caches bot instances across games,
+        # so the agent's counters AND its spray rng must rewind to the
+        # fresh-instance state or a seed's outcome depends on which games a
+        # worker ran before it (measured: 2 W/L flips in 8 replayed seeds).
+        self.agent._reset()
+        self.agent.rng = random.Random(2026)
 
     def act(self, v):
         me, en = v["self"], v["enemy"]

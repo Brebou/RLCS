@@ -1383,6 +1383,31 @@ class Vulture:
                 if self.fm_on:
                     for i in range(NDIR):
                         scores[i] -= fw * max(0.0, pen[i] - base - th)
+                    # X4 NEIGHBOR-LOCAL SEARCH (mva2-mirror): the reference
+                    # bot's edge is not its fire schedule (both schedule
+                    # mirrors A/B'd negative or flat in Round 4) - it is
+                    # the local search that re-caps the anchor by rollout
+                    # evidence (5 caps, swap at >=4 HP over 12 frames, ~30%
+                    # of hot decisions).  Same primitive on our side: in a
+                    # hot state, the anchor's two nearest caps are re-scored
+                    # on the SAME rollout (no extra budget) and win only on
+                    # a decisive margin (8 HP - double the reference swap
+                    # gate, because our horizon is 5x longer and the C
+                    # heuristic is the standing anchor).  Round-3 forensics
+                    # killed GLOBAL reordering (th=0 flipped semi-overfit
+                    # games); the neighbor family is the minimal wedge the
+                    # forensics leave alive.
+                    if (os.environ.get("VULTURE_FM_LOCAL", "1") != "0"
+                            and not (desperate or kill) and dist < 7.5):
+                        a = max(range(NDIR), key=lambda j: scores[j])
+                        pa = pen[a]
+                        bi, bc = a, pa
+                        for k in (1, -1, 2, -2):
+                            j = (a + k) % NDIR
+                            if pen[j] < bc - 8.0:
+                                bc, bi = pen[j], j
+                        if bi != a:
+                            scores[bi] += scores[a] - scores[bi] + 1.0
                 # X3c dash pricing: the same rollouts with a frame-0 dash,
                 # cached for the dash ladder below (veto a dash whose 3.75 u
                 # commitment lands in a warhead lane / corner / hull; endorse
