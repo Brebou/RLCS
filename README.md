@@ -1,48 +1,39 @@
-# Automathon
+# RLCS — Recursive self-improving bot population on Automathon 1.0.0
 
-Automathon est un duel 2D de vaisseaux spatiaux, conçu comme support d'un hackathon d'intelligence artificielle :
-chaque équipe écrit en Python l'agent qui pilote son vaisseau, avec des règles écrites à la main, de
-l'apprentissage par renforcement, ou les deux.
+This repository holds the full research output of a 15+ hour hackathon run on
+[Automathon 1.0.0](https://github.com/antorchn/automathon): a fixed-point,
+60 Hz deterministic 1-v-1 tank duel (bullets, guided warheads, shields, dashes,
+a shrinking zone, inner-wall corridors).
 
-**Pour commencer : [DEMARRAGE.md](DEMARRAGE.md).**
+## What is here
 
-## Récupérer le kit
+- **`PythonAI/agents/vulture/`** — **Vulture**, our competition agent:
+  hierarchical C-scored heuristics (24-direction geometric core at 0.98 µs/frame),
+  trace-hardened overlay stack, missile/dash ladders, optional C forward-model
+  planner (`vulture_fm.c`, knob-gated).
+- **`research/lab/`** — the whole research lab: bot population (`bots.py`),
+  round-robin harness, match tracer, registries, experiments.
+- **`research/results/`** — round-by-round research notes with measurements
+  (rounds 1–6, FM planner, fence-cracker, dash pricing, Middle flagship).
+- **`research/snapshot_vulture_agent/`** — frozen tournament snapshot of Vulture.
+- **`game/`**, `PythonAI/` — the original Automathon engine and Python AI scaffold
+  (engine docs: `DEMARRAGE.md`, `README.old.md`).
 
-Chaque version publiée a, dans les releases de ce dépôt, un kit tout-en-un par plateforme : le jeu graphique et le
-Headless (simulateur sans affichage) déjà compilés, et le kit Python. Rien d'autre à installer que
-[uv](https://docs.astral.sh/uv/).
+## Headline results (full round-robin, 22 bots x 3 seeds x both sides)
 
-| Kit | Pour |
-|---|---|
-| `Automathon_<version>_Windows.zip` | PC Windows 10 ou 11, 64 bits |
-| `Automathon_<version>_Windows-ARM64.zip` | PC Windows 11 sur processeur ARM (Snapdragon) : jeu et Headless natifs ARM64 (voir l'installation dans `DEMARRAGE.md`) |
-| `Automathon_<version>_Linux-x86-64.zip` | PC Linux x86-64 |
-| `Automathon_<version>_MacOS-arm64.zip` / `…_MacOS-x64.zip` | Mac Apple Silicon / Mac Intel |
-| `Automathon_<version>_Linux-ARM-databricks.zip` | Databricks sur processeurs ARM : Headless et kit Python, sans jeu graphique (sur une machine x86, le kit `Linux-x86-64`) |
+| Bot | Record | Note |
+|---|---|---|
+| **Middle** | **124/126** | synthesis flagship: Vulture's full stack + C forward-model planner always on |
+| Vulture | 122/126 | perfect vs the rest of the pool; loses only the planner race to Middle |
+| striker / feinter | 93 / 84 | best of the raised population |
+| ... | ... | 20 distinct personalities, floor lifted every round |
+| dummy | 13/126 | untouched control |
 
-## Contenu du dépôt
+## Method (the open loop)
 
-| Dossier | Contenu |
-|---|---|
-| `PythonAI/` | Kit Python : communication avec le jeu, environnement Gymnasium, agents d'exemple, entraînement PPO, évaluation. Documentation complète : [PythonAI/README.md](PythonAI/README.md) |
-| `databricks/` | Guide des participants (`guide_participants_automathon.html`, à ouvrir dans un navigateur) et notebooks Databricks : `automathon_demarrage.ipynb` (premier agent et envoi dans l'Arène), `Automathon_Databricks.ipynb` (entraînement détaillé dans un Volume personnel) |
-| `game/` | Code source du jeu : règles en C# (`game/AutomathonUnity/Assets/Core/`), projet Unity, simulateur Headless |
-| `tools/` | `smoke_test.py` (test rapide du Headless) et `build.py` (compilation) |
+Never stop improving the **whole population**, never nerf the top, no adversarial
+tuning, no collapse (personality-fitted fixes only), every round: forensics on
+field data -> a new globally-correct principle -> measure with an honest
+distribution. See `research/results/` for every decision and its numbers.
 
-Le code du jeu fait foi pour les règles exactes : vitesses, dégâts, collisions, génération des cartes.
-
-## Compiler soi-même (facultatif)
-
-Les kits de la release suffisent. Pour recompiler depuis ce dépôt :
-
-```bash
-python tools/build.py headless     # Headless pour la plateforme courante (.NET SDK 10)
-python tools/build.py game         # jeu graphique (Unity 6000.0.66f2 exactement, éditeur fermé)
-```
-
-Les sorties vont dans `build/`, où le kit Python les trouve automatiquement.
-
-## Crédits
-
-Jeu : CStudio, sous licence MIT (`game/LICENSE.md`), dont l'explosion de lumière de fin de match. Kit Python et
-outillage : Automatants.
+---
