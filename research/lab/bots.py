@@ -49,9 +49,10 @@ class RushBot:
             u = (dx / n, dy / n)
         # JAVELIN CHECK: armed steel converging inside 1.7u with impact in
         # (0.04, 0.55) s -> side-step dash across the rail
+        steel = None
         for m, own in zip(v["missiles"], v["missile_owner"]):
-            if own != 1 or me["cd_da"] > 1e-6:
-                break
+            if own != 1:
+                continue
             sp = max((m[2] ** 2 + m[3] ** 2) ** 0.5, 1e-6)
             mux, muy = m[2] / sp, m[3] / sp
             rel = (me["x"] - m[0]) * mux + (me["y"] - m[1]) * muy
@@ -59,9 +60,23 @@ class RushBot:
                 continue
             cpa2 = (m[0] + mux * rel - me["x"]) ** 2 + (m[1] + muy * rel - me["y"]) ** 2
             tau = rel / sp
-            if cpa2 < 1.7 ** 2 and 0.04 < tau < 0.55:
-                return act((-muy, mux), u, me["cd_mg"] <= 1e-6, 0,
-                           me["cd_sh"] <= 1e-6 and n < 9, 1)
+            if cpa2 < 3.0 ** 2:
+                steel = (mux, muy, cpa2, tau)
+                if cpa2 < 1.7 ** 2 and 0.04 < tau < 0.55 and me["cd_da"] <= 1e-6:
+                    return act((-muy, mux), u, me["cd_mg"] <= 1e-6, 0,
+                               me["cd_sh"] <= 1e-6 and n < 9, 1)
+        # the blind charge-dash is SPENT CAPITAL: never burn it while steel
+        # is inbound (traced vs missilespam 1046600570: cd_da=0.45 at
+        # impact - the dodge can never fire if the dash is spammed on cd),
+        # and angle the charge across the rail while the warhead closes
+        if steel is not None:
+            mux, muy, cpa2, tau = steel
+            px_, py_ = -muy, mux
+            s_ = 1.0 if ((me["x"] * py_ - me["y"] * px_) > 0) else -1.0
+            m = (u[0] * 0.6 + px_ * s_ * 0.8, u[1] * 0.6 + py_ * s_ * 0.8)
+            return act(m, u, me["cd_mg"] <= 1e-6,
+                       1 if (me["cd_ms"] <= 1e-6 and n > 4.0) else 0,
+                       me["cd_sh"] <= 1e-6, 0)
         m = u if d2 > 2 * 2 else (-u[0], -u[1])
         return act(m, u, me["cd_mg"] <= 1e-6,
                    1 if (me["cd_ms"] <= 1e-6 and n > 4.0) else 0,
@@ -382,6 +397,12 @@ class FarmerBot:
     def _reset(self):
         self.last_en_cd = 2.0
         self.en_fired_t = 99.0
+        self.last_x = None
+        self.last_y = None
+        self.last_t = 0.0
+        self.stuck_t = 0.0
+        self.plow_t = -9.0
+        self.plow_v = (0.0, 0.0)
     def act(self, v):
         me, en = v["self"], v["enemy"]
         if me is None or en is None or v["done"]:
@@ -407,6 +428,26 @@ class FarmerBot:
             mx, my = (perp[0] * 0.5, perp[1] * 0.5)
         if v["t"] > 12 and (abs(me["x"]) > zx - 1.5 or abs(me["y"]) > zy - 1.5):
             mx, my = (0.35 * -me["x"] / max(abs(me["x"]), 0.1), 0.35 * -me["y"] / max(abs(me["y"]), 0.1))
+        # THE PLOW (traced vs vice 690389849: wedged on the lintel tip at
+        # (-7.30,-0.03) - commanded (0.35,+0) while wall contact zeroed the
+        # velocity, frozen at (-7.98,0.01) forever, bled out post-40).
+        # A plow that hits a rock goes around it: commanded motion with no
+        # displacement means wedged - veer along the wall tangent, side
+        # alternating, until the wheels turn again.
+        dt_ = max(v["t"] - self.last_t, 1e-3)
+        if abs(mx) + abs(my) > 0.2 and self.last_x is not None:
+            moved = ((me["x"] - self.last_x) ** 2 + (me["y"] - self.last_y) ** 2) ** 0.5
+            self.stuck_t = 0.0 if moved > 0.08 else self.stuck_t + dt_
+            if self.stuck_t > 0.6:
+                sp_ = max((mx * mx + my * my) ** 0.5, 1e-6)
+                ux_, uy_ = mx / sp_, my / sp_
+                s_ = 1.0 if (int(v["frame"] // 13) % 2) else -1.0
+                self.plow_v = (uy_ * s_, -ux_ * s_)
+                self.plow_t = v["t"]
+                self.stuck_t = 0.0
+        self.last_x, self.last_y, self.last_t = me["x"], me["y"], v["t"]
+        if v["t"] - self.plow_t < 1.0:
+            mx, my = self.plow_v
         muz = (me["x"] + u[0] * 0.7, me["y"] + u[1] * 0.7)
         tgt = np.array([en["x"], en["y"]])
         for _ in range(3):
@@ -1235,6 +1276,31 @@ def missile_fence_block(me, v, rad=2.4):
     return (mb[0] + mb[2] * 0.25 - me["x"], mb[1] + mb[3] * 0.25 - me["y"])
 
 
+def missile_fence_late(me, v, rad=2.4, tau_max=0.38):
+    """LATE fence wedge (traced stonewall vs rush 463270971: the whole-path
+    CPA trigger casts the plane ~1 s before impact and the GUIDED warhead
+    re-steers around the static plane - 400 through a standing fence).
+    A fence cast inside the last tau_max seconds cannot be out-flown: the
+    missile has no room to curve.  Returns None or the fence aim."""
+    for mb, mo in zip(v["missiles"], v["missile_owner"]):
+        if mo != 1:
+            continue
+        rx, ry = me["x"] - mb[0], me["y"] - mb[1]
+        sp = (mb[2] ** 2 + mb[3] ** 2) ** 0.5
+        if sp < 1e-6:
+            continue
+        along = rx * mb[2] + ry * mb[3]
+        if along <= 0:
+            continue
+        tau = along / (sp * sp)
+        cx, cy = rx - mb[2] * tau * sp, ry - mb[3] * tau * sp
+        if (cx * cx + cy * cy) ** 0.5 < rad and tau <= tau_max \
+                and me["cd_sh"] <= 1e-6:
+            return (mb[0] + mb[2] * 0.25 - me["x"],
+                    mb[1] + mb[3] * 0.25 - me["y"])
+    return None
+
+
 def missile_dash_block(me, v, me_cd_da, rad=1.8):
     """Dash wedge: cross the warhead (dash ignores missiles); side away
     from the CPA point.  Returns None or a move dir."""
@@ -1260,6 +1326,7 @@ class JokerBot:
         self.orb = 1.0
         self.swap_t = 5.0
         self.fire_t = -9.0
+        self.bite_t = 0.0
 
     def act(self, v):
         me, en = v["self"], v["enemy"]
@@ -1276,6 +1343,8 @@ class JokerBot:
         u = (dx / d, dy / d)
         perp = (-u[1] * self.orb, u[0] * self.orb)
         espeed = (en["vx"] ** 2 + en["vy"] ** 2) ** 0.5
+        if espeed > 20.0:
+            self.bite_t = t          # the mark dashed: the show has an audience
         our_fan = any((en["x"] - b[0] - b[2] * min((d / BULLET_SPEED), 0.9)) ** 2 +
                       (en["y"] - b[1] - b[3] * min((d / BULLET_SPEED), 0.9)) ** 2 < 2.6
                       for b in v["bullets"]) if len(v["bullets"]) else False
@@ -1311,6 +1380,17 @@ class JokerBot:
                 gun = 1
         elif d < 4.5 and me["cd_mg"] <= 1e-6 and en["cd_da"] > 0.35:
             gun = 1                           # band burst on closing window
+        # BOREDOM PLINK (traced vs turtle 977332392: both gun branches are
+        # gated on the mark being dash-spent - a turtle never dashes, so
+        # the joker dealt 0 damage over 2054 frames and was chipped dead).
+        # The bait show needs an audience: a mark that has not dashed in
+        # 8 s never bites, so the punish tempo is dead weight and the joker
+        # plinks on the civilian clock and sieges the fort with warheads.
+        bored = (t - self.bite_t) > 8.0
+        if bored and me["cd_mg"] <= 1e-6 and d < 16.0:
+            gun = 1
+        if bored and me["cd_ms"] <= 1e-6 and d > 5.0:
+            ms = 1
         if gun:
             self.fire_t = t
         # bracket the jink: alternate lead depths so the fan covers a
@@ -1709,14 +1789,24 @@ class StonewallBot:
         if abs(me["x"]) > 2.0 or abs(me["y"]) > 1.5:
             mv = unit((-me["x"] * 0.3, -me["y"] * 0.3))
         shld = ms = gun = 0
-        # PICKET STANDS: the plane lives 10 s but the cooldown is 2 s -
-        # re-casting every cooldown forced the gun-0 early return every
-        # decision forever, so any enemy holding d in (2.0, 11) muted us
-        # for the whole match (traced harasser 1027106298: died 0/1000 in
-        # 17 s without a shot).  Re-raise only after the standing plane
-        # expires; while it stands, fall through and let the lane check
-        # decide (defense-in-depth: the picket covers, the gaps chip).
-        if d < 11.0 and me["cd_sh"] <= 1e-6 and \
+        # ANTI-AIR FIRST (traced vs rush 463270971: the t=0 picket burned
+        # the shield cooldown and the picket branch early-returned BEFORE
+        # the missile-fence check ever ran - the opening warhead hit the
+        # bare hull for 400 at t=1.7).  Steel in the air outranks the wall:
+        # when a warhead converges, the fence goes across its rail.
+        mb_early = missile_fence_late(me, v, 2.4)
+        if mb_early is not None and me["cd_sh"] <= 1e-6:
+            return act(mv, unit(mb_early), 0, 0, 1, 0)
+        # PICKET ON THE PRESS (d<6): the garrison holds its ram until the
+        # siege engine is sighted or the enemy truly commits.  Traced rush
+        # 463270971: at spawn d~10.5 < 11 the picket cast on the FIRST
+        # decision, the cooldown burned, and the opening warhead hit the
+        # bare hull at t=1.7 - the late AA fence (above) can only preempt
+        # if the ram is still holstered.  Volley cover from beyond 6 stays
+        # with the THREAT FENCE below (n_th>=3, any range) - that is what
+        # catches striker's fans (regression 1028649391 was the sidestep,
+        # since retired, not the picket range).
+        if d < 6.0 and me["cd_sh"] <= 1e-6 and \
                 v["t"] - self.picket_t > 9.5:
             shld = 1
             self.picket_t = v["t"]
@@ -1729,10 +1819,10 @@ class StonewallBot:
                 return act(mv, aim, 0, 1, 1, 0)
             aim = u
             # the enemy INSIDE our own picket plane is the crossfire gap:
-            # with them between us and the plane (d < 2.0) our fan hits
-            # their hull before it can reach the picket, so the mute rule
-            # does not apply
-            g = 1 if (me["cd_mg"] <= 1e-6 and d < 2.0) else 0
+            # with them between us and the plane the fan hits their hull
+            # before it can reach the picket (muzzle 0.7, plane 2.0, hull
+            # 0.419 -> true out to d<2.5), so the mute rule does not apply
+            g = 1 if (me["cd_mg"] <= 1e-6 and d < 2.5) else 0
             return act(mv, aim, g, 0, 1, 0)
         lt = min(d / BULLET_SPEED, 0.9)
         aim = unit((en["x"] + en["vx"] * lt - me["x"],
@@ -1744,6 +1834,20 @@ class StonewallBot:
         # bore by design, corr failed every tick, zero shots, 0/1000)
         blocked = segment_blocked(me["x"] + aim[0] * 0.7, me["y"] + aim[1] * 0.7,
                                   en["x"], en["y"], v["walls"], v["shields"], 0.15)
+        # sky noise: how much of their steel is actually inbound right now
+        n_th_sky = 0
+        for b in v["bullets"]:
+            rel = (me["x"] - b[0]) * -b[2] + (me["y"] - b[1]) * -b[3]
+            if rel > 0 and rel < (BULLET_SPEED * 0.8) ** 2:
+                if (b[0] + b[2] * 0.3 - me["x"]) ** 2 + \
+                        (b[1] + b[3] * 0.3 - me["y"]) ** 2 < 2.6:
+                    n_th_sky += 1
+        # FIGHT FROM THE GAP - RETIRED (traced iterations vs rush
+        # 463270971 / striker 1028649391 / joker 45992022: every sidestep
+        # gate that opens the lane off the picket trades a win elsewhere -
+        # the picket line IS the firing solution for this bot; the lane
+        # mute is only fatal when the enemy can out-wait the fence, and
+        # the late AA fence + widened crossfire gap carry that case).
         if me["cd_mg"] <= 1e-6 and not blocked and d < 14.0:
             gun = 1
         ZX = v["zone"]
