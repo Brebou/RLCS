@@ -640,7 +640,16 @@ class Vulture:
 
     MEM_NAME = "vulture_memory.json"
 
-    def __init__(self, mem_path=None):
+    def __init__(self, mem_path=None, fm=None, fm_dash_base=None):
+        # per-instance FM switches (round 5): the module-level _FM_ON bound
+        # the planner to process-global env, which contaminated any bot
+        # constructed after a FM-forced one in the same worker. Vulture the
+        # apex keeps the env default (OFF); Middle (the synthesis flagship)
+        # constructs with fm=True - the planner is its structural edge.
+        self.fm_on = (os.environ.get("VULTURE_FM", "0") == "1"
+                      if fm is None else bool(fm))
+        self.fm_dash_base = (os.environ.get("VULTURE_FM_DASH_BASE", "0") == "1"
+                             if fm_dash_base is None else bool(fm_dash_base))
         self.mem_path = mem_path or os.environ.get(
             "VULTURE_MEM", os.path.join(AGENT_DIR, self.MEM_NAME))
         self.mem = {}
@@ -1310,8 +1319,7 @@ class Vulture:
         # VULTURE_FM_DASH_BASE=1: dash pricing runs as a BASE wedge (movement
         # overlay stays off) - the FM judges only the 3.75 u commitment, not
         # the walking direction, so it cannot reorder knife candidates.
-        _fm_db = os.environ.get("VULTURE_FM_DASH_BASE", "0") == "1"
-        if ((_FM_ON or _fm_db) and not (desperate or kill)
+        if ((self.fm_on or self.fm_dash_base) and not (desperate or kill)
                 and (en["cd_mg"] < 1.9 or ms_inbound or dist < 7.0)
                 and (self.pt["n"] % 2 == 0)):
             try:
@@ -1343,7 +1351,7 @@ class Vulture:
                 # pure-reordering overlay.
                 th = float(os.environ.get("VULTURE_FM_TH", "300"))
                 fw = float(os.environ.get("VULTURE_FM_BLEND", "0.5"))
-                if _FM_ON:
+                if self.fm_on:
                     for i in range(NDIR):
                         scores[i] -= fw * max(0.0, pen[i] - base - th)
                 # X3c dash pricing: the same rollouts with a frame-0 dash,

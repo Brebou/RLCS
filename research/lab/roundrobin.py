@@ -15,7 +15,7 @@ from runner2 import run_matrix
 ROSTER = ["sentinel", "striker", "stonewall", "harasser", "edgerunner",
           "feinter", "joker", "tumbler", "warden", "cross",
           "dummy", "rush", "turtle", "kite", "missilespam", "dancer",
-          "shutter", "ghost", "farmer", "vice"]
+          "shutter", "ghost", "farmer", "vice", "middle"]
 
 
 def build_jobs(roster, seeds_per_side=1, include_anchor=("Vulture", {})):

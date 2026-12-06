@@ -18,8 +18,9 @@ def _stop():
 class Vulture:
     """Same act(v) contract as the other lab bots."""
 
-    def __init__(self, mem_path=None):
-        self.brain = policy.Vulture(mem_path=mem_path)
+    def __init__(self, mem_path=None, fm=None, fm_dash_base=None):
+        self.brain = policy.Vulture(mem_path=mem_path, fm=fm,
+                                    fm_dash_base=fm_dash_base)
         self._done_reported = False
 
     def act(self, v):

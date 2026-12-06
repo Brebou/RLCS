@@ -448,8 +448,18 @@ class FarmerBot:
             mx, my = ((hx - me["x"]) / hd * 0.6, (hy - me["y"]) / hd * 0.6)
         elif d < 4.5:
             mx, my = (perp[0] * 0.5, perp[1] * 0.5)
-        if v["t"] > 12 and (abs(me["x"]) > zx - 1.5 or abs(me["y"]) > zy - 1.5):
-            mx, my = (0.35 * -me["x"] / max(abs(me["x"]), 0.1), 0.35 * -me["y"] / max(abs(me["y"]), 0.1))
+        else:
+            # camped but NEVER a statue (harasser 202201384: we stood at
+            # (-3,-0.6) for 12 s - zero movement, zero fire, zero shield -
+            # and the enemy walked in at leisure and fanned us down 640->0
+            # in 2.5 s): slow orbit around the home point so lead-aim has
+            # to track us, and graze away from anything closing inside 10
+            # - the pen fence stays at fan range, the zone clock is ours.
+            sgn = 1.0 if (int(v["frame"] // 90) % 2) else -1.0
+            mx, my = (perp[0] * 0.3 * sgn, perp[1] * 0.3 * sgn)
+            if d < 10.0:
+                mx -= u[0] * 0.45
+                my -= u[1] * 0.45
         # THE PLOW (traced vs vice 690389849: wedged on the lintel tip at
         # (-7.30,-0.03) - commanded (0.35,+0) while wall contact zeroed the
         # velocity, frozen at (-7.98,0.01) forever, bled out post-40).
@@ -479,10 +489,34 @@ class FarmerBot:
         aim = unit((tgt[0] - me["x"], tgt[1] - me["y"]))
         my_sh = [r for r, o in zip(v["shields"], v["shield_owner"]) if len(v["shield_owner"]) and o == 0]
         open_line = not segment_blocked(muz[0], muz[1], tgt[0], tgt[1], v["walls"], my_sh, 0.12)
+        # fan-incoming: bullets on a rail that reaches us within 0.5 s
+        # (cd-jump sniffing missed the cast entirely - cd_sh stayed 0.00
+        # through a 660 HP fan death; the bullets themselves cannot lie)
+        fan_in = False
+        for btl, own in zip(v["bullets"], v["bullet_owner"]):
+            if own != 1:
+                continue
+            sp = max((btl[2] ** 2 + btl[3] ** 2) ** 0.5, 1e-6)
+            bx, by = btl[2] / sp, btl[3] / sp
+            rel = (me["x"] - btl[0]) * bx + (me["y"] - btl[1]) * by
+            if rel <= 0:
+                continue
+            lat = abs((me["x"] - btl[0]) * by - (me["y"] - btl[1]) * bx)
+            if lat < 1.6 and rel / sp < 0.5:
+                fan_in = True
+                break
         threatened = self.en_fired_t < 1.0
-        shield = me["cd_sh"] <= 1e-6 and d < 11 and (threatened or d < 6 or v["t"] > 30)
-        fire = me["cd_mg"] <= 1e-6 and open_line and d < 12
-        missile = me["cd_ms"] <= 1e-6 and d > 5.0 and threatened
+        shield = me["cd_sh"] <= 1e-6 and d < 11 and (fan_in or threatened or d < 6 or v["t"] > 30)
+        # shoot the herd when it stops moving: a fan at a 7 u/s orbiter
+        # whiffs, and every whiff opens our reload window to a rhythm bot
+        # (harasser 202201384: 60 damage dealt ALL GAME - we fed it)
+        espeed = (en["vx"] ** 2 + en["vy"] ** 2) ** 0.5
+        fire = (me["cd_mg"] <= 1e-6 and open_line and d < 12
+                and (espeed < 6.0 or d < 5.0))
+        # harvest shot: warheads are for the slow or the already-culling,
+        # never a trade war with a spammer (the zone clock is our weapon)
+        missile = (me["cd_ms"] <= 1e-6 and d > 5.0 and
+                   (threatened or espeed < 1.5 or en["hp"] < 500.0))
         return act((mx, my), aim, fire, missile, shield, 0)
 
 
@@ -2188,7 +2222,7 @@ ALL_BASELINES.update({"sentinel": SentinelBot, "striker": StrikerBot,
 #   dashes out of its own burst, never takes a negative long-term trade.
 # =====================================================================
 
-class MiddleBot:
+class MiddleLiteBot:
     def _reset(self):
         self.en_cd_prev = 2.0
         self.en_csh_prev = 10.0
@@ -2448,4 +2482,22 @@ class MiddleBot:
             my = 0.0
         return act(unit((mx, my)), aim, mg, ms, sh, dash)
 
-ALL_BASELINES.update({"middle": MiddleBot})
+
+
+# =====================================================================
+# Middle: the synthesis flagship (round 5 rebuild)
+# =====================================================================
+# The merge directive, done honestly. Audit result: Vulture's machinery
+# already supersets every pool trait in trace-hardened form (fan corridors
+# refuse up-shield fans, tube-empty hold defers the fence for warheads,
+# self-mute awareness, knife/bleed-race gates). A Python re-distillation
+# scored 92/126 - a strict subset. So Middle v2 = Vulture's full stack
+# (C scorer, overlays, ladders, forecast) + the structural edge Vulture
+# leaves unused: the FM forward-model planner always ON, dash pricing
+# included. General capability, not opponent tuning. The Python
+# distillation survives as "middlelite" for population diversity.
+class MiddleBot(Vulture):
+    def __init__(self):
+        super().__init__(fm=True, fm_dash_base=True)
+
+ALL_BASELINES.update({"middle": MiddleBot, "middlelite": MiddleLiteBot})
