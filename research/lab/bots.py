@@ -1,5 +1,6 @@
 """Bots for Automathon 1.0.0. action = [movx,movy,aimx,aimy, mg,missile,shield,dash] (floats, buttons >0)."""
 import numpy as np
+import math
 from lab import ARENA_X, ARENA_Y, segment_blocked
 
 SHIP_R = 0.419
@@ -2175,3 +2176,276 @@ ALL_BASELINES.update({"sentinel": SentinelBot, "striker": StrikerBot,
                       "stonewall": StonewallBot, "harasser": HarasserBot,
                       "edgerunner": EdgeRunnerBot, "feinter": FeinterBot,
                       "vice": ViceBot})
+
+
+# =====================================================================
+# Middle - the synthesis (population round 5)
+# One frame built from the proven doctrines of the whole loop:
+#   ledger + zone clock (Vulture), reload-window fire rhythm (harasser),
+#   fan-arrival picket (turtle), dash economy (ghost), warhead doctrine
+#   (fence-cracker + wall-pin).  Identity: the mid-range duelist - holds
+#   4.2-6.2, fires when THEIR gun spends, shields when their fan arrives,
+#   dashes out of its own burst, never takes a negative long-term trade.
+# =====================================================================
+
+class MiddleBot:
+    def _reset(self):
+        self.en_cd_prev = 2.0
+        self.en_csh_prev = 10.0
+        self.en_sh = 0
+        self.orbit = 1.0
+        self.lcg = 987654321
+        self.my_fire_t = -9.0
+        self.my_fire_d = 99.0
+
+    def act(self, v):
+        me, en = v["self"], v["enemy"]
+        if me is None or en is None or v["done"]:
+            return STOP
+        if v["frame"] == 0:
+            self._reset()
+        t = v["t"]
+        dx, dy = en["x"] - me["x"], en["y"] - me["y"]
+        d = max((dx * dx + dy * dy) ** 0.5, 1e-6)
+        u = (dx / d, dy / d)
+        perp = (-u[1], u[0])
+        lead = me["hp"] - en["hp"]
+        zone_phase = t > 10.0
+        post40 = t > 40.0
+        desperate = (lead < -300.0 and zone_phase) or post40 and lead < 0
+        contain = lead > 250.0 and zone_phase and not post40
+        zx, zy = v["zone"]
+
+        # ---- perception bookkeeping (harasser/turtle lessons) ----
+        en_fan_fresh = self.en_cd_prev < 1.9 and en["cd_mg"] > 1.9
+        if en_fan_fresh:
+            self.lcg = (self.lcg * 1103515245 + 12345) & 0x7fffffff
+            if self.lcg % 100 < 45:
+                self.orbit = -self.orbit
+        if self.en_csh_prev < 1.8 and en["cd_sh"] > 1.8:
+            self.en_sh += 1
+        self.en_cd_prev = en["cd_mg"]
+        self.en_csh_prev = en["cd_sh"]
+        their_spend = en["cd_mg"] > 1.0       # their reload window = ours
+        our_spend = me["cd_mg"] > 1.0
+
+        # ---- lead aim (3 iterations) ----
+        tgt = np.array([en["x"], en["y"]])
+        for _ in range(3):
+            L = ((tgt[0] - me["x"]) ** 2 + (tgt[1] - me["y"]) ** 2) ** 0.5
+            tt = L / BULLET_SPEED
+            tgt = np.array([en["x"] + en["vx"] * tt, en["y"] + en["vy"] * tt])
+        aim = unit((tgt[0] - me["x"], tgt[1] - me["y"]))
+
+        # their shield state (global guard: fans into an up shield are
+        # 600 HP of ammo burned for zero - the 1500 HP fence eats them)
+        _shl = v.get("shields")
+        their_sh_up = bool(_shl is not None and len(_shl) > 0 and
+                           any(s[6] == 1 for s in _shl if len(s) > 6))
+
+        # ---- warhead defense (rush's javelin check, weaponized) ----
+        inbound = None
+        for m, own in zip(v["missiles"], v["missile_owner"]):
+            if own != 1:
+                continue
+            sp = max((m[2] ** 2 + m[3] ** 2) ** 0.5, 1e-6)
+            mux, muy = m[2] / sp, m[3] / sp
+            rel = (me["x"] - m[0]) * mux + (me["y"] - m[1]) * muy
+            if rel <= 0:
+                continue
+            lat = abs((me["x"] - m[0]) * muy - (me["y"] - m[1]) * mux)
+            cpa_d = lat
+            cpa_t = rel / sp
+            if cpa_d < 2.6 and 0.0 < cpa_t < 0.9 and \
+                    (inbound is None or cpa_t < inbound[1]):
+                inbound = ((m[0], m[1], mux, muy), cpa_t, cpa_d)
+        our_ms = any(o == 0 for o in v["missile_owner"])
+
+        dash = 0
+        mg = 0
+        ms = 0
+        sh = 0
+        m = u  # default: close
+
+        if inbound is not None and not desperate:
+            (mx0, my0, mux, muy), cpa_t, cpa_d = inbound
+            # fan it down if the bore is close and the gun is up
+            to_m = unit((mx0 - me["x"], my0 - me["y"]))
+            bore = to_m[0] * aim[0] + to_m[1] * aim[1]
+            dm = ((mx0 - me["x"]) ** 2 + (my0 - me["y"]) ** 2) ** 0.5
+            if me["cd_mg"] <= 1e-6 and dm < 9.0 and bore > 0.93:
+                mg = 1
+                aim = to_m
+            elif me["cd_da"] <= 1e-6 and ((cpa_d < 1.8 and cpa_t < 0.6)
+                                          or (cpa_d < 3.2 and cpa_t < 0.35)):
+                # side-step ACROSS the rail (9 i-frames at impact)
+                sgn = 1.0 if (me["x"] * muy - me["y"] * mux) > 0 else -1.0
+                m = (-mux * sgn, -muy * sgn)
+                dash = 1
+            elif me["cd_sh"] <= 1e-6 and cpa_d < 2.2 and d > 2.0:
+                # dash spent: the picket tanks one full warhead (doctrine)
+                sh = 1
+                aim = unit((mx0 - me["x"], my0 - me["y"]))
+        if desperate:
+            m = u
+        elif contain:
+            # hold the outer band; the zone clock is our weapon.
+            # If THEY are the one bleeding (outside the zone), the free
+            # win is distance: hold max range, spend nothing
+            # (missilespam 771445219: we hovered at 6 u eating warheads
+            # for 10 s with a 274 lead while the zone did our job)
+            if abs(en["x"]) > zx or abs(en["y"]) > zy:
+                rad = 0.0 if d > 8.5 else 1.0
+            else:
+                rad = 0.0 if d > 6.4 else (1.0 if d < 5.2 else 0.35)
+            m = (u[0] * rad + perp[0] * 0.8 * self.orbit,
+                 u[1] * rad + perp[1] * 0.8 * self.orbit)
+        elif post40 and lead > 0:
+            # bleed race won by distance: keep them at max fan range
+            m = u if d > 7.0 else (perp[0] * self.orbit, perp[1] * self.orbit)
+        else:
+            rad = 0.0
+            if d > 6.2:
+                rad = 1.0
+            elif d < 4.2:
+                rad = -1.0
+            if their_spend and me["cd_mg"] <= 0.4 and d > 4.6:
+                rad = max(rad, 0.7)          # window push
+            if our_spend and en["cd_mg"] < 1.0 and d < 9.5:
+                # tariff: exit (kite 771445219: the 6.5 brake walked us
+                # into every volley - approach only inside our window)
+                rad = min(rad, -0.5) if rad >= 0 else rad - 0.5
+            m = (u[0] * rad + perp[0] * 0.75 * self.orbit,
+                 u[1] * rad + perp[1] * 0.75 * self.orbit)
+
+        # ---- zone guard (ghost round-4 fix, generalized) ----
+        if zone_phase and (abs(me["x"]) > zx - 2 or abs(me["y"]) > zy - 2):
+            ox, oy = abs(me["x"]) > zx - 2, abs(me["y"]) > zy - 2
+            ix = -1.0 if me["x"] > 0 else 1.0
+            iy = -1.0 if me["y"] > 0 else 1.0
+            if ox and oy:
+                m = (ix, iy)
+            elif oy:
+                m = (perp[0] * 0.6 * self.orbit, iy)
+            else:
+                m = (ix, perp[1] * 0.6 * self.orbit)
+            m = unit(m)
+            if me["cd_da"] <= 1e-6 and (abs(me["x"]) > zx + 1.0
+                                        or abs(me["y"]) > zy + 1.0):
+                dash = 1
+
+        # ---- fan-arrival picket (turtle): shield when their fan lands ----
+        # yield to a killing window: our own shield blocks our own bullets,
+        # so picketing the instant our killing fan is ready blanks the win.
+        # Fire first; the shield re-arms in 2.0 s for the reply.
+        # ALSO defer while a warhead is inbound (missilespam bait-punish):
+        # a fan landing during inbound steel is the bait - the shield is
+        # warhead insurance (1500 HP tanks a full 600+400) and must be
+        # there when the warhead arrives, not spent 1.8 s early on a fan.
+        if (me["cd_sh"] <= 1e-6 and en["cd_mg"] < 0.35 and 2.0 < d < 6.5
+                and not desperate and inbound is None
+                and not (me["cd_mg"] <= 0.3 and en["hp"] <= 630.0
+                         and not their_sh_up)):
+            sh = 1
+
+        # ---- fire discipline (harasser window rhythm) ----
+        if me["cd_mg"] <= 1e-6 and d < 10.5 and inbound is None:
+            espeed = (en["vx"] ** 2 + en["vy"] ** 2) ** 0.5
+            clear = not segment_blocked(me["x"] + aim[0] * 0.7,
+                                        me["y"] + aim[1] * 0.7,
+                                        tgt[0], tgt[1], v["walls"],
+                                        v["shields"], 0.12)
+            mutual = me["cd_mg"] <= 1e-6 and en["cd_mg"] <= 1e-6 and d < 2.6
+            # burst-race arithmetic (dancer forensics): a landed fan KILLS
+            # at 600 HP - no posture or fire rhythm may veto a winning shot
+            # NOTE (license A/B, 3 variants): blanket kill-shot / knife
+            # fire overrides cost ~6 wins pool-wide (striker, rush, vice)
+            # and only paid against the dancer - kept OFF as a matter of
+            # doctrine: window discipline IS the merger trait here.
+            ok = (clear and not their_sh_up and
+                  (their_spend or d > 7.0 or desperate or mutual
+                   or (d < 2.3 and en["cd_mg"] > 0.35)))
+            if ok:
+                mg = 1
+                self.my_fire_t = t
+                self.my_fire_d = d
+
+        # ---- missile ladder (Vulture doctrine) ----
+        # strict gate (Vulture _ms_gate): ANY enemy steel airborne owns
+        # the lane - a trade war with a spammer is a negative trade
+        lane_occupied = (inbound is not None or our_ms or
+                         any(o == 1 for o in v["missile_owner"]))
+        if me["cd_ms"] <= 1e-6 and not lane_occupied and not desperate:
+            slow = (en["vx"] ** 2 + en["vy"] ** 2) ** 0.5 < 1.0
+            near_border = abs(en["x"]) > 11.5 or abs(en["y"]) > 6.6
+            fire_ms = None
+            if self.en_sh >= 2 and 3.0 <= d <= 6.8:
+                fire_ms = "fence"      # warhead through the picket
+            elif near_border and slow and d > 2.2:
+                fire_ms = "pin"        # wall-pin: detonate at projection
+            elif slow and zone_phase and d >= 1.9:
+                fire_ms = "camped"
+            elif their_spend and 3.5 <= d <= 7.5 and not their_sh_up:
+                fire_ms = "window"     # they cannot answer a fan mid-flight
+            elif lead > 150.0 and zone_phase and 3.0 <= d <= 7.0:
+                fire_ms = "ledger"     # fence-cracker's ahead-cousin
+            elif en["hp"] < 640.0 and d < 9.0:
+                fire_ms = "kill"
+            if fire_ms:
+                ms = 1
+                if fire_ms == "pin":
+                    px = max(-13.5, min(13.5, en["x"]))
+                    py = max(-7.1, min(7.1, en["y"]))
+                    aim = unit((px - me["x"], py - me["y"]))
+
+        # ---- dash economy (ghost: legs after the burst, in for the kill) --
+        if (dash == 0 and me["cd_da"] <= 1e-6 and
+                0.0 < t - self.my_fire_t < 0.55 and self.my_fire_d < 5.2 and
+                not desperate and not contain):
+            # post-fan disengage, jittered (landing-punisher lesson)
+            jr = (0.22 + 0.11 * (self.lcg % 3)) * \
+                (1.0 if self.lcg % 100 < 50 else -1.0)
+            px, py = -perp[0] * self.orbit, -perp[1] * self.orbit
+            ca, sa = math.cos(jr), math.sin(jr)
+            px, py = px * ca - py * sa, px * sa + py * ca
+            m = unit((px, py))
+            lx, ly = me["x"] + px * 3.75, me["y"] + py * 3.75
+            if abs(lx) < 12.4 and abs(ly) < 6.9:
+                dash = 1
+        if (dash == 0 and me["cd_da"] <= 1e-6 and me["cd_mg"] <= 0.4 and
+                3.2 < d < 5.2 and en["cd_mg"] > 0.5 and
+                en["hp"] < 400 and not inbound):
+            # ghost kill-dash, corrected (striker 771445219: the old gate
+            # fired on their_spend = cd>1.0 = RIGHT AFTER their fan - we
+            # dashed into the next one, mg=0 stole our trigger, -420).
+            # Land and unload only when their reply is not imminent.
+            m = u
+            lx, ly = me["x"] + u[0] * 3.75, me["y"] + u[1] * 3.75
+            if abs(lx) < 12.4 and abs(ly) < 6.9:
+                dash = 1
+
+        if dash == 1:
+            mg = 0      # disjoint edge: the dash steals the trigger
+        mx, my = unit(m)
+        # wall-slide (dancer 771445219: Middle parked 1 s against the
+        # (-1.6,3.7) lintel with a perfect approach command - the engine
+        # blocked it and it ate a fan standing still): if the lane ahead
+        # is walled, rotate onto whichever tangent is clear
+        if segment_blocked(me["x"], me["y"],
+                           me["x"] + mx * 1.4, me["y"] + my * 1.4,
+                           v["walls"], v["shields"], 0.30):
+            for rot in (1.05, -1.05, 1.8, -1.8):
+                ca, sa = math.cos(rot), math.sin(rot)
+                rx, ry = mx * ca - my * sa, mx * sa + my * ca
+                if not segment_blocked(me["x"], me["y"],
+                                       me["x"] + rx * 1.4, me["y"] + ry * 1.4,
+                                       v["walls"], v["shields"], 0.30):
+                    mx, my = rx, ry
+                    break
+        if abs(me["x"]) > 11.6 and mx * (1.0 if me["x"] > 0 else -1.0) > 0:
+            mx = 0.0    # (feinter 771445219: died frozen ON y=7.31 twice)
+        if abs(me["y"]) > 6.7 and my * (1.0 if me["y"] > 0 else -1.0) > 0:
+            my = 0.0
+        return act(unit((mx, my)), aim, mg, ms, sh, dash)
+
+ALL_BASELINES.update({"middle": MiddleBot})
