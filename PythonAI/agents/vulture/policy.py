@@ -2129,6 +2129,16 @@ class Vulture:
         # are not the dodging kind this cycle - fire (first mover at
         # knife-band wins the exchange, an even trade signed AHEAD wins
         # the bleed race).
+        # DODGE-ENVELOPE LICENSE (see the veto inside): the fan is a beam
+        # that flies dist/17 s; a fast target with its dash loaded clears
+        # it whole (jink flips every 2 frames around the lead mean, the
+        # dash adds 3.75 u of escape).  Landing evidence over 3 traced
+        # matches: every landed fan on EITHER side was fired from <=3.5 u;
+        # mid-range fans into a loaded dash landed ~0 while donating the
+        # reload window.  Beyond 2.8 u, fire only into a spent dodge (or
+        # a target that cannot use one: slow, cornered) - otherwise hold
+        # and let the approach spend the reload gap; desperate/bleeding
+        # states keep variance as the asset.
         elif sh == 0 and me["cd_mg"] <= 1e-6 and dist < 17.0 and \
                 (fan_clear or dist < 1.3 or
                  (dist < 2.3 and en["cd_mg"] > 1.5) or
@@ -2156,6 +2166,9 @@ class Vulture:
                      espeed >= 6.0 and d_trend > -0.6 and
                      not (kill or desperate)) and \
                 not _br_hold and \
+                not (2.8 <= dist < 6.0 and en["cd_da"] <= 0.20 and
+                     espeed >= 3.0 and not en_cornered and
+                     not (kill or desperate or bleeds)) and \
                 espeed < 24.0 and (
                     (aimx * ux + aimy * uy) >
                     (0.80 if (dist < 2.0 and (kill or bleed_race_ours))
@@ -2583,7 +2596,19 @@ class Vulture:
                     not ms_hold and not en_ms_fresh and \
                     (en["cd_mg"] > (0.25 if desperate else
                                     (0.80 if close_game else 0.50)) or
-                     kill or (en_cornered and en["cd_mg"] > 0.25))):
+                     kill or (en_cornered and en["cd_mg"] > 0.25)) and \
+                    (kill or desperate or en_cornered or
+                     me["cd_mg"] <= 0.40)):
+                # ATTACK WITH THE BURST (mirrored from the traced raid
+                # economy, not from any one opponent: a dash-in lands at
+                # 1.4-2.4 u where the bullets arrive inside the dodge
+                # envelope - the visit is only worth its risk when OUR
+                # burst lands on arrival (cd_mg <= ~0.40 covers the dash
+                # + flight + one decision) and THEIR dodge cannot eat it
+                # (cd_da up = the burst whiffs, cd_mg hot = the visit is
+                # a donation into tir_fin_dash-style punishers).  When
+                # the burst cannot be on our arrival, the dash stays
+                # holstered - the 4-6 u band is approach, not presence.
                 # surprised landing distance (jitter breaks the reply timing)
                 self._lcg = (self._lcg * 1103515245 + 12345) & 0x7fffffff
                 land_r = 2.0 + (0.4 if self._lcg % 100 < 35 else 0.0)

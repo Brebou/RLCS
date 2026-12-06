@@ -598,7 +598,13 @@ def _fm_state(v, seen):
             m.x, m.y, m.vx, m.vy = row[0], row[1], row[2], row[3]
             m.rot = math.atan2(m.vy, m.vx) if (m.vx or m.vy) else 0.0
             m.owner, m.alive, m.life = own, 1, 300
-            m.armed, m.travelled = 1, 2.0
+            # armed truth (engine-read Missile.cs): a round arms only after
+            # 1.0 u travelled; an UNARMED round that touches anything
+            # (hull, wall, fence) FIZZLES for zero damage - every defense
+            # spent on one is a spend against a dud.  Rows without the
+            # flag (legacy bridges) keep the old armed assumption.
+            m.armed = int(row[4]) if len(row) > 4 else 1
+            m.travelled = 2.0 if m.armed else 0.0
             nm += 1
     st.nm = nm
     nsh = 0
@@ -1693,6 +1699,58 @@ class Vulture:
                     scores[i] += 130.0      # tangential: slide around the end
                 else:
                     scores[i] += 220.0      # back-off: break the contact
+        # ZONE FLOOR: the engine bleeds 50 HP/s from the instant the hull's
+        # centre crosses the rect edge - the largest sustained rate in the
+        # game after a direct warhead, and it ignores every other argument.
+        # Weighted zone terms (claim, desperate re-entry) can be outvoted by
+        # band/dodge/retreat terms; near or outside the edge the candidate
+        # set is restricted to margin-restoring directions instead.  A live
+        # warhead cpa keeps precedence (its dodge owns the i-frames and the
+        # ladder already re-enters afterwards).
+        _zf_on = not os.environ.get("VULTURE_NO_ZONEFLOOR")
+        _ss_on = not os.environ.get("VULTURE_NO_SPLASH")
+        if zone_active and not ms_due and _zf_on:
+            _out_now = (max(abs(mex) - zhx, 0.0) + max(abs(mey) - zhy, 0.0))
+            if _out_now > -0.25:
+                _gain = []
+                for i in range(NDIR):
+                    _px = mex + CANDS[i][0] * SPEED * 0.5
+                    _py = mey + CANDS[i][1] * SPEED * 0.5
+                    _out = max(abs(_px) - zhx, 0.0) + max(abs(_py) - zhy, 0.0)
+                    _gain.append(_out_now - _out)
+                if max(_gain) > 0.05:
+                    for i in range(NDIR):
+                        if _gain[i] <= 0.0:
+                            scores[i] -= 1e9
+                # closed floor (zhx/zhy -> 0): nothing restores margin -
+                # pay by penetration depth so the fight happens over the
+                # arena centre, not in a corner (the 40 s+ race is won on
+                # position quality, not on who reached the wall first).
+                elif max(_gain) <= 0.0 and zhx < 1.0:
+                    for i in range(NDIR):
+                        _px = mex + CANDS[i][0] * SPEED * 0.5
+                        _py = mey + CANDS[i][1] * SPEED * 0.5
+                        scores[i] -= (abs(_px) + abs(_py)) * 120.0
+        # SPLASH STANDOFF: an armed warhead's blast is flat 400 within a
+        # 1.0 u trigger (engine: aoe collider + hull = ~1.4 reach) - a
+        # fence that eats the direct hit still detonates ON the lane, and
+        # candidates that end the step beside the detonation point pay the
+        # splash anyway.  Price the predicted detonation position.
+        for _mb in (missiles if _ss_on else []):
+            if len(_mb) > 4 and _mb[4] < 0.5:
+                continue          # unarmed rounds cannot detonate (fizzle on contact)
+            _md = math.hypot(_mb[0] - mex, _mb[1] - mey)
+            if _md > 6.0:
+                continue
+            _mt = min(_md / MISSILE_SPEED, 0.5)
+            _mx = _mb[0] + _mb[2] * _mt
+            _my = _mb[1] + _mb[3] * _mt
+            for i in range(NDIR):
+                _px = mex + CANDS[i][0] * SPEED * 0.5
+                _py = mey + CANDS[i][1] * SPEED * 0.5
+                _d2 = (_px - _mx) ** 2 + (_py - _my) ** 2
+                if _d2 < 1.5 ** 2:
+                    scores[i] -= (1.5 - math.sqrt(_d2)) * 400.0
         best = max(range(NDIR), key=lambda i: scores[i])
         movx, movy = CANDS[best]
         self._pin_cmd = (movx, movy)
@@ -1927,10 +1985,28 @@ class Vulture:
             s_aim = (en["ax"], en["ay"])
 
         sh = 0
+        # FENCE DISCIPLINE (spawn census, 3 seeds vs mva_2: warhead-fence
+        # was 22/35 picket spawns, 16 of them with our gun LOADED; MG census
+        # same seeds: 578 gun-ready aligned in-range decisions, the fan-lane
+        # blocker was a SHIELD in 87% - own picket alone 186, both 312,
+        # enemy alone 2).  A picket lives 10 s; the visible round it answers
+        # lives ~1.5 s.  Met with a fence while our gun is loaded, the
+        # picket keeps taxing the muzzle lane long after the round is gone
+        # (7.3 such pickets/match ~ 73 picket-seconds of self-mute).  The
+        # loaded-gun answers are the fan (shoot-down detonates the round at
+        # >2.2 u) and the dash (i-frames on the final dive); the fence is
+        # the reload-time answer.  Class principle, opponent-agnostic:
+        # match the defense's cost to the threat's duration.
+        if sh_branch == "warhead-fence" and not (ms_due or me["cd_mg"] > 0.9):
+            shield_wanted = False
         if shield_wanted and me["cd_sh"] <= 1e-6:
             sh = 1
             aimx, aimy = s_aim
             mg = 0        # a fresh fence would self-mute our own fan
+            if os.environ.get("VULTURE_MGCENSUS"):
+                print(f"VDBG3 t={t:.2f} shSPAWN br={sh_branch} d={dist:.2f} "
+                      f"mymg={me['cd_mg']:.2f} enmg={en['cd_mg']:.2f} "
+                      f"enms={en['cd_ms']:.2f}", flush=True)
 
         # ---------------- MG ----------------
         mg = 0
@@ -1966,8 +2042,11 @@ class Vulture:
             _br_hold = (t - self._brh_t0) < 0.40
         else:
             self._brh_t0 = None
-        if missiles and me["cd_mg"] <= 1e-6 and not our_ms and \
-                me["cd_sh"] > 1e-6 and sh == 0:
+        if missiles and me["cd_mg"] <= 1e-6 and not our_ms and sh == 0:
+            # (fence-first used to gate this on cd_sh>0; under fence
+            # discipline the loaded-gun shoot-down IS the first answer
+            # when the fence is withheld, so only a fence fired this tick
+            # keeps the gun holstered)
             best_sc = -1e18
             for mb in missiles:
                 md = math.hypot(mb[0] - mex, mb[1] - mey)
@@ -2050,6 +2129,16 @@ class Vulture:
         # are not the dodging kind this cycle - fire (first mover at
         # knife-band wins the exchange, an even trade signed AHEAD wins
         # the bleed race).
+        # DODGE-ENVELOPE LICENSE (see the veto inside): the fan is a beam
+        # that flies dist/17 s; a fast target with its dash loaded clears
+        # it whole (jink flips every 2 frames around the lead mean, the
+        # dash adds 3.75 u of escape).  Landing evidence over 3 traced
+        # matches: every landed fan on EITHER side was fired from <=3.5 u;
+        # mid-range fans into a loaded dash landed ~0 while donating the
+        # reload window.  Beyond 2.8 u, fire only into a spent dodge (or
+        # a target that cannot use one: slow, cornered) - otherwise hold
+        # and let the approach spend the reload gap; desperate/bleeding
+        # states keep variance as the asset.
         elif sh == 0 and me["cd_mg"] <= 1e-6 and dist < 17.0 and \
                 (fan_clear or dist < 1.3 or
                  (dist < 2.3 and en["cd_mg"] > 1.5) or
@@ -2077,9 +2166,16 @@ class Vulture:
                      espeed >= 6.0 and d_trend > -0.6 and
                      not (kill or desperate)) and \
                 not _br_hold and \
-                (aimx * ux + aimy * uy) > \
-                (0.80 if (dist < 2.0 and (kill or bleed_race_ours))
-                 else self.mg_align) and espeed < 24.0:
+                not (2.8 <= dist < 6.0 and en["cd_da"] <= 0.20 and
+                     espeed >= 3.0 and not en_cornered and
+                     not (kill or desperate or bleeds)) and \
+                espeed < 24.0 and (
+                    (aimx * ux + aimy * uy) >
+                    (0.80 if (dist < 2.0 and (kill or bleed_race_ours))
+                     else self.mg_align)):
+                # CHANNEL TRIGGER note (A/B'd out vs a hard dodger: extra
+                # fans at a 0.62 aim-channel land ~0 and starve the shoot-
+                # down stream of its reload window - traced mva2 777 block).
             # reload-race gate (point-blank): inside the band an even
             # 60/60 fan exchange is a pure coin flip on the next reload —
             # and an even trade signed at equal HP loses mathematically
@@ -2111,8 +2207,8 @@ class Vulture:
             mg = 1
             self.last_mg_t = t
             self.pt["my_mg_t"].append(t)
-        if os.environ.get("VULTURE_DBG") and dist < 3.5 and \
-                me["cd_mg"] <= 1e-6 and mg == 0 and sh == 0:
+        if me["cd_mg"] <= 1e-6 and mg == 0 and sh == 0 and \
+                os.environ.get("VULTURE_MGCENSUS"):
             _adot = aimx * ux + aimy * uy
             _g1 = bool(fan_clear or dist < 1.3 or
                        (dist < 2.3 and en["cd_mg"] > 1.5))
@@ -2121,10 +2217,16 @@ class Vulture:
                                      (lead > -170.0 or bleeds)))
             _hold = bool(bleed_race_ours and dist >= 1.6 and
                          en["cd_da"] <= 0.12)
+            _brk = bool(2.3 <= dist < 4.0 and en["cd_mg"] <= 0.35 and
+                        espeed >= 6.0 and d_trend > -0.6 and
+                        not (kill or desperate))
+            _ns_en = sum(1 for o in obb if o[6] == 1.0)
+            _ns_my = sum(1 for o in obb if o[6] == 2.0)
             print(f"VDBG3 t={t:.2f} mgBLK d={dist:.2f} g1={int(_g1)} "
-                  f"g2={int(_g2)} hold={int(_hold)} adot={_adot:.3f} "
+                  f"g2={int(_g2)} hold={int(_hold)} brk={int(_brk)} "
+                  f"adot={_adot:.3f} "
                   f"espd={espeed:.1f} lead={lead:.0f} bro={bleed_race_ours:d} "
-                  f"enmg={en['cd_mg']:.2f}", flush=True)
+                  f"enmg={en['cd_mg']:.2f} sh={_ns_my}/{_ns_en}", flush=True)
 
         # ---------------- dash doctrine ----------------
         dash_dir = None
@@ -2341,11 +2443,47 @@ class Vulture:
                 # 25.75, 600 direct at 25.80).  Trigger inside the window
                 # so the immunity COVERS the detonation; earlier tt is the
                 # fence's job (it is already up from the ms_cpa<1.2 branch).
+                # I-FRAME HONESTY + ARMED TRUTH (engine-read Missile.cs;
+                # traced 780736051): the immune window is 0.15 s, so a dash
+                # fired at linear tt > ~0.22 expires BEFORE the real
+                # detonation - a 2.4 rad/s guided round simply re-steers
+                # onto our live spot after it, and the dash that should
+                # have covered the dive is gone (traced: kill-dash at
+                # tt=0.41 with our own picket just raised, i-frame out
+                # 0.25 s pre-blast, 400 splash anyway; and a second dash
+                # on a round that was still UNARMED at 1.46 u - contact
+                # with an unarmed round is a zero-damage fizzle, so that
+                # dash armed the dud and burned the i-frame the armed
+                # dive needed 0.4 s later).  Fire only on contact-imminent
+                # reach (any round - an i-frame through the arm/fizzle
+                # race is safe either way) or an ARMED round whose linear
+                # tt the immunity truly covers - near-straight rounds only
+                # (curv < 1.0 keeps linear tt honest, the documented
+                # ms_curv doctrine, here finally wired); benders must be
+                # inside the plane radius where the picket cannot save us.
+                _reach = 0.90 + 0.07 * min(ms_rad, 13.0)
+                _armed_n = sum(1 for mb in missiles
+                               if len(mb) > 4 and mb[4] >= 0.5)
+                # STRICT ARMED GATE: only an ARMED round earns the dash.
+                # An unarmed round cannot hurt us on contact (it fizzles),
+                # its first observation reads curv=0 ('straight') and its
+                # reach-read fires the dash one to two decisions before the
+                # real armed dive - the spent i-frame (cd 0.7) is exactly
+                # what the dive needs (traced 780736051: dash on the
+                # unarmed frame at 2.93, armed contact at 3.47 with
+                # cd_da 0.2 - 600 direct; hold instead and the kill-dash
+                # fires at 3.33-3.40 with the immunity covering it).
+                _kd_fire = bool(_armed_n) and \
+                    (ms_dist < _reach or
+                     (ms_cpa[0] <= 0.22 and
+                      (ms_curv < 1.0 or ms_dist < 1.6)))
                 best_mb, best_dd = None, 9.9
-                for mb in missiles:
-                    tt, dd = self._cpa(mb[0], mb[1], mb[2], mb[3], mex, mey)
-                    if dd < best_dd:
-                        best_dd, best_mb = dd, mb
+                if _kd_fire:
+                    for mb in missiles:
+                        tt, dd = self._cpa(mb[0], mb[1], mb[2], mb[3],
+                                           mex, mey)
+                        if dd < best_dd:
+                            best_dd, best_mb = dd, mb
                 if best_mb is not None:
                     vs = math.hypot(best_mb[2], best_mb[3]) or 1.0
                     p1 = (-best_mb[3] / vs, best_mb[2] / vs)
@@ -2362,7 +2500,8 @@ class Vulture:
                     print(f"VDBG-K t={t:6.2f} msd={ms_dist:.2f} "
                           f"cpa=({ms_cpa[0]:.2f},{ms_cpa[1]:.2f}) "
                           f"curv={ms_curv:.1f} conv={ms_conv} tti={ms_tti:.2f} "
-                          f"rad={ms_rad:.1f} radd={ms_rad_d:.2f}",
+                          f"rad={ms_rad:.1f} radd={ms_rad_d:.2f} "
+                          f"fire={int(bool(best_mb))}",
                           flush=True)
             elif (min_cpa[0] < 1.0 and min_cpa[1] < 0.55) or \
                     ((not ms_inbound or ms_cpa[1] > 0.9) and
@@ -2398,9 +2537,10 @@ class Vulture:
                 if not _tube_hot:
                     dash_dir = CANDS[best_e]
                     dash_branch = "evade"
-            elif (dist < 2.6 and en["cd_mg"] <= 0.12 and
+            elif ((dist < 2.6 or (dist < 3.3 and en["cd_da"] <= 0.05)) and
+                  en["cd_mg"] <= 0.12 and
                   min_cpa[0] > 1.2 and not ms_inbound and
-                  not en_ms_fresh and not ms_hold and not ms_due and
+                  not ms_hold and not ms_due and
                   not (kill or desperate) and
                   not (post40 and lead < 0.0) and
                   not (_en_holding and dist > 1.9)):
@@ -2419,6 +2559,18 @@ class Vulture:
                 # band.  Held only out of the post-40 death race: there a
                 # behind-and-bleeding tank wants variance, not patience
                 # (the 1045897814 forced-fire deathlock stays armed).
+                # DIVE-RAID REACH (traced mva_2 324633725 t=30.13-30.33):
+                # hot gun + LOADED dash means the point-blank burst starts
+                # from up to dive range (2.78 -> 0.57 in one step, 480
+                # landed while our dash idled in hand); at that range the
+                # bullets arrive inside one decision interval, so the
+                # dodge must be bought BEFORE the dive, not after.  The
+                # old en_ms_fresh veto (their tube merely WARM) is what
+                # disarmed the preempt there - their warhead launch 0.4 s
+                # earlier froze our ladder through the raid without the
+                # round ever threatening (cpa wide, no converge); the
+                # veto now reads the round itself (ms_inbound/due/hold),
+                # not the reload line.
                 best_e, best_s = -1, -1e18
                 for i in range(NDIR):
                     lx = mex + CANDS[i][0] * DASH_DIST
@@ -2444,7 +2596,19 @@ class Vulture:
                     not ms_hold and not en_ms_fresh and \
                     (en["cd_mg"] > (0.25 if desperate else
                                     (0.80 if close_game else 0.50)) or
-                     kill or (en_cornered and en["cd_mg"] > 0.25))):
+                     kill or (en_cornered and en["cd_mg"] > 0.25)) and \
+                    (kill or desperate or en_cornered or
+                     me["cd_mg"] <= 0.40)):
+                # ATTACK WITH THE BURST (mirrored from the traced raid
+                # economy, not from any one opponent: a dash-in lands at
+                # 1.4-2.4 u where the bullets arrive inside the dodge
+                # envelope - the visit is only worth its risk when OUR
+                # burst lands on arrival (cd_mg <= ~0.40 covers the dash
+                # + flight + one decision) and THEIR dodge cannot eat it
+                # (cd_da up = the burst whiffs, cd_mg hot = the visit is
+                # a donation into tir_fin_dash-style punishers).  When
+                # the burst cannot be on our arrival, the dash stays
+                # holstered - the 4-6 u band is approach, not presence.
                 # surprised landing distance (jitter breaks the reply timing)
                 self._lcg = (self._lcg * 1103515245 + 12345) & 0x7fffffff
                 land_r = 2.0 + (0.4 if self._lcg % 100 < 35 else 0.0)
@@ -2459,8 +2623,8 @@ class Vulture:
                 if math.hypot(L[0] - mex, L[1] - mey) <= DASH_DIST + 0.3:
                     dash_dir = self._unit(L[0] - mex, L[1] - mey)
                     dash_branch = "dash-in"
-            elif t - self.last_mg_t < 0.75 and dist < 1.7 and \
-                    (not ms_due and not en_ms_fresh and not en_ms_soon
+            elif t - self.last_mg_t < 0.75 and dist < 2.4 and \
+                    (not ms_due and not en_ms_soon and not ms_inbound
                      or (min_cpa[0] < 1.4 and not ms_hold)):
                 # post-fan disengage: the band visit exists to fire the
                 # point-blank fan — the instant it spends, exit before
