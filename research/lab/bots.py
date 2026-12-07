@@ -2501,3 +2501,22 @@ class MiddleBot(Vulture):
         super().__init__(fm=True, fm_dash_base=True)
 
 ALL_BASELINES.update({"middle": MiddleBot, "middlelite": MiddleLiteBot})
+
+
+# External opponent reference: mva_2 v14, stored verbatim in opponents/
+# (never edited, never tuned). Registered for benchmarking only.
+try:
+    from mva2_bot import Mva2Bot  # noqa: E402
+    ALL_BASELINES.update({"mva2": Mva2Bot})
+except Exception as _mva2_err:  # pragma: no cover
+    import sys as _sys
+    print(f"[bots] mva2 adapter unavailable: {_mva2_err}", file=_sys.stderr)
+
+# Best: mva2 v14 core + grafted vulture/middle algorithms (shoot-down stream
+# + FM forward-model planner). Synthesis bot, not a tuning exercise.
+try:
+    from best_bot import BestBot  # noqa: E402
+    ALL_BASELINES.update({"best": BestBot})
+except Exception as _best_err:  # pragma: no cover
+    import sys as _sys2
+    print(f"[bots] best adapter unavailable: {_best_err}", file=_sys2.stderr)

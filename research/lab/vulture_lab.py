@@ -4,7 +4,12 @@ import os
 import math
 import numpy as np
 
-sys.path.insert(0, "/workspace/automathon/PythonAI/agents/vulture")
+_vd = os.path.dirname(os.path.abspath(__file__))
+for _cand in ("/workspace/automathon/PythonAI/agents/vulture",
+              os.path.join(_vd, "..", "..", "PythonAI", "agents", "vulture")):
+    if os.path.isdir(_cand):
+        sys.path.insert(0, _cand)
+        break
 import policy  # noqa: E402
 
 if "VULTURE_MEM" not in os.environ:
@@ -39,8 +44,9 @@ class Vulture:
         # gives (traced rush 101000404: EM visible at d=1.09 armed=0, impact
         # 400 one decision later; the old armed-filter made us decision-blind
         # and every close warhead landed with the fence unraised)
-        for m, o in zip(v["missiles"], v["missile_owner"]):
-            (emissiles if o == 1 else mmissiles).append(m[:4].tolist())
+        for mi, (m, o) in enumerate(zip(v["missiles"], v["missile_owner"])):
+            (emissiles if o == 1 else mmissiles).append(
+                m[:4].tolist() + [float(v["missile_armed"][mi])])
 
         obb = []
         for w in v["walls"]:
