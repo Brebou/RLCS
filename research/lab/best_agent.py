@@ -13,7 +13,27 @@ Reglages figes (v13) : {"esq_fuite": 1, "esq_raf_dist": 6.5, "esquive_rafale": 0
   "bouclier_avance": 1, "garde_missile": 1}
 Regle du jeu utile : une capacite declenchee part dans la direction de la decision PRECEDENTE.
 
-NOTE: stored VERBATIM as provided (opponent reference for benchmarking; never edited).
+NOTE: BEST core = the v14 reference policy with the warhead shoot-down
+graft ON (BEST graft 1, kill switch VULTURE_BEST_SD), plus three targeted
+grafts shipped OFF after honest ablation (60 games/arm, fresh process,
+clean harness; baseline v14+shootdown = 34/60 vs mva2, 56/60 vs middle):
+
+  graft 2 dash-landing interception (VULTURE_BEST_DLI): aim the live burst
+    at the enemy dash LANDING point (dash = 3.75 u along the previous
+    decision, 25 u/s, 9 i-frames) instead of velocity-lead.  Measured
+    33/60 vs mva2, 58/60 vs middle - neutral-to-marginal, inside
+    cross-process noise (+-5).  Promising vs dash-heavy archetypes.
+  graft 3 unarmed-dud hug (VULTURE_BEST_DUD): an unarmed round that touches
+    the hull fizzles for zero damage, so a point-blank launch should be
+    hugged, not outrun.  Measured 24/60 (gate 1.72) and 26/60 (tightened
+    1.3) vs mva2 - the hold eats raw 600s when the round arms a frame
+    early.  Dead on this gate family.
+  graft 4 dodge-window warhead hold (VULTURE_BEST_MHOLD, lab adapter):
+    hold our warhead until their dash cannot meet the impact.  Measured
+    23/60 vs mva2 - the hold gifts the reference free aggression.
+
+The FM forward-model overlay lives in agent.py (also default OFF). The
+docstring above is the reference author's.
 """
 
 import json
