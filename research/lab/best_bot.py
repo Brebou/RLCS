@@ -40,6 +40,34 @@ ZONE_END = 40.0
 ZONE_DPS = 50.0
 
 
+def _middle_view(v):
+    """lab view -> vulture/middle view (the format fm_overlay consumes).
+
+    Round-7 fix: the first BestBot passed the raw lab view and fm_overlay's
+    v["me"] raised KeyError inside the try/except - the FM graft was a
+    silent no-op in every pre-fix A/B. Mirrors vulture_lab.act's conversion."""
+    ebullets = [b[:4].tolist() for b, o in
+                zip(v["bullets"], v["bullet_owner"]) if o == 1]
+    mbullets = [b[:4].tolist() for b, o in
+                zip(v["bullets"], v["bullet_owner"]) if o == 0]
+    emissiles, mmissiles = [], []
+    for mi, (m, o) in enumerate(zip(v["missiles"], v["missile_owner"])):
+        (emissiles if o == 1 else mmissiles).append(
+            m[:4].tolist() + [float(v["missile_armed"][mi])])
+    obb = []
+    for w in v["walls"]:
+        r = w[4]
+        obb.append([w[0], w[1], w[2], w[3], math.cos(r), math.sin(r), 0.0])
+    for s, o in zip(v["shields"], v["shield_owner"]):
+        r = s[4]
+        obb.append([s[0], s[1], s[2], s[3], math.cos(r), math.sin(r),
+                    1.0 if o == 1 else 2.0])
+    return dict(frame=v["frame"], t=v["t"], me=v["self"], en=v["enemy"],
+                ebullets=ebullets, mbullets=mbullets, emissiles=emissiles,
+                mmissiles=mmissiles, obb=obb,
+                zhx=v["zone"][0], zhy=v["zone"][1], outcome=v["outcome"])
+
+
 class BestBot(Mva2Bot):
     """act(v) contract identical to the other lab bots."""
 
@@ -66,7 +94,7 @@ class BestBot(Mva2Bot):
             if key not in self._fm_seen:
                 self._fm_seen[key] = v["frame"]
 
-        if os.environ.get("VULTURE_BEST_FM", "1") == "0":
+        if os.environ.get("VULTURE_BEST_FM", "0") != "1":
             return out
         try:
             dist = math.hypot(en["x"] - me["x"], en["y"] - me["y"])
@@ -80,7 +108,7 @@ class BestBot(Mva2Bot):
             hot = (en["cd_mg"] < 1.9 or ms_inbound or dist < 7.0)
             if not hot or desperate or dist > 7.5 or self._n % 2:
                 return out
-            pen = fm_overlay(v, self._fm_seen, frames=60)
+            pen = fm_overlay(_middle_view(v), self._fm_seen, frames=60)
             # X4 NEIGHBOR-LOCAL SWAP: anchor = nearest 24-cap to v14's cap
             a = min(range(NDIR),
                     key=lambda j: -(
