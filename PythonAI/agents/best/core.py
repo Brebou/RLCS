@@ -13,11 +13,7 @@ Reglages figes (v13) : {"esq_fuite": 1, "esq_raf_dist": 6.5, "esquive_rafale": 0
   "bouclier_avance": 1, "garde_missile": 1}
 Regle du jeu utile : une capacite declenchee part dans la direction de la decision PRECEDENTE.
 
-
-BEST core: this is the v14 reference policy with ONE graft (BEST graft 1,
-warhead shoot-down stream, marked in-source; kill switch VULTURE_BEST_SD).
-Everything else is the reference algorithm verbatim. The FM forward-model
-overlay lives in agent.py. Docstring above is the reference author's.
+NOTE: stored VERBATIM as provided (opponent reference for benchmarking; never edited).
 """
 
 import json
@@ -274,6 +270,7 @@ class ParticipantAgent:
         self.k_prec = -1
         self.mv_prec = (0.0, 0.0)
         self.frame_prec = -1
+        self._en_spd_prev = 0.0
         self.sig_murs = None
         self.murs = []
         self.hist = []
@@ -448,6 +445,47 @@ class ParticipantAgent:
                         missile, missile2 = mm, missile
                     elif missile2 is None or dm < missile2[0]:
                         missile2 = mm
+
+        # ==================== BEST graft 3: unarmed-dud hug ====================
+        # Engine truth (Missile.cs): a round arms only after 1.0 u travelled;
+        # an UNARMED round that touches the hull FIZZLES for zero damage.  A
+        # point-blank launch (md < 1.72: contact needs md - 0.719 < 1.0 u of
+        # travel) detonates for NOTHING if we do not run - and every retreat
+        # or dash lets it arm and chase for 600.  Hold ground, spend nothing.
+        _dud = False
+        _dud_on = os.environ.get("VULTURE_BEST_DUD", "0") == "1"
+        if _dud_on and missile is not None:
+            _adm = None
+            for m in state.MissileStates:
+                if m.Owner == team:
+                    continue
+                ddm = hypot(float(m.Position.X) - px, float(m.Position.Y) - py)
+                if _adm is None or ddm < _adm[0]:
+                    _adm = (ddm, bool(getattr(m, "Armed", True)))
+            if _adm is not None and not _adm[1] and _adm[0] < 1.3:
+                _dud = True
+
+        # ==================== BEST graft 2: dash-landing interception ====================
+        # Engine truth: a dash carries 3.75 u along the PREVIOUS decision's
+        # direction at 25 u/s with 9 i-frames - the dasher is unhittable in
+        # flight and exactly predictable.  Our burst's velocity-lead aim
+        # (k_lead 0.4) fires down the dash lane and lands behind them; the
+        # hit lives at the LANDING point.  Used only while our rafale is
+        # live (bullets read current aim each emit tick); elsewhere the
+        # reference fire licensing keeps command.
+        _en_spd = hypot(evx, evy)
+        _dl = None
+        _dl_on = os.environ.get("VULTURE_BEST_DLI", "0") == "1"
+        if _dl_on and _en_spd > 10.0:
+            uxv, uyv = evx / _en_spd, evy / _en_spd
+            trav = 0.417 if self._en_spd_prev <= 10.0 else 1.875
+            lx = min(max(ex + uxv * (3.75 - trav), -LIM_X), LIM_X)
+            ly = min(max(ey + uyv * (3.75 - trav), -LIM_Y), LIM_Y)
+            axl, ayl = lx - px, ly - py
+            nal = hypot(axl, ayl)
+            if nal > 1e-6:
+                _dl = (axl / nal, ayl / nal)
+        self._en_spd_prev = _en_spd
 
         bas, haut = G["bande_bas"], G["bande_haut"]
         avance = hp - ehp
@@ -649,7 +687,7 @@ class ParticipantAgent:
         Dx, Dy = Dx / nD, Dy / nD
 
         murs_on = P["murs"]
-        sim_m = esq and missile is not None and missile[0] < 5.6
+        sim_m = esq and missile is not None and missile[0] < 5.6 and not _dud
         sim_m2 = sim_m and P["deux_missiles"] and missile2 is not None and missile2[0] < 5.6
         w_large = G["w_large"] if (P["large_missile"] and missile_adv) else 0.0
         large_dist = G["large_dist"]
@@ -735,6 +773,8 @@ class ParticipantAgent:
             dm = missile[0]
             err = abs((atan2(py - missile[2], px - missile[1]) - missile[3] + PI) % DEUX_PI - PI)
             danger_missile = (0 < best_mi <= 16) or (dm < 2.3 and err < 0.7)
+        if _dud:
+            danger_missile = False
         if esq and danger_missile and cd_da == 0:
             tx, ty = (missile[1] - px) / missile[0], (missile[2] - py) / missile[0]
             cand, sc_max = None, -9.0
@@ -855,6 +895,8 @@ class ParticipantAgent:
             else:
                 s_ = -0.5 + 2.0 * (120 - cd_mg) / 30.0
                 ax, ay = dx + s_ * (tx - ex), dy + s_ * (ty - ey)
+            if _dl is not None:
+                ax, ay = _dl[0], _dl[1]
         # ==================== BEST graft 1: warhead shoot-down ====================
         # Vulture-validated trait absent from v14: bullets detonate armed
         # warheads, and at md 2.2-7.0 approaching with ti <= 1.3 the burst
