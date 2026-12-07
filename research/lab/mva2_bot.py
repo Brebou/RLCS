@@ -46,6 +46,10 @@ _ensure_bridge()
 
 sys.path.insert(0, os.path.join(_HERE, "opponents"))
 from mva2_agent import ParticipantAgent  # noqa: E402
+import mva2_agent as _mva2_mod  # noqa: E402
+
+if os.environ.get("VULTURE_TEST_DET", "0") == "1":
+    _mva2_mod.perf_counter = lambda: 0.0
 
 
 class _Vec:

@@ -29,6 +29,12 @@ Round-7 note: an earlier lab adapter passed the raw lab view to fm_overlay
 and the KeyError was swallowed - the FM graft contributed nothing there.
 This bridge adapter builds the native vulture view directly, so the overlay
 is wired correctly from the start.
+
+Round-9 correction: the 34/60 and 56/60 figures above were noise-contaminated
+(v14's 2.8 ms clock guard is nondeterministic under CPU contention). Under
+the deterministic harness the shoot-down graft is a real -4 (28/60 vs 32/60
+clean) and is now default OFF, matching agents/Final_agent; see core.py
+docstring for the full causal record.
 """
 
 import os

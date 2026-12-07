@@ -54,6 +54,40 @@ clean harness; baseline v14+shootdown = 34/60 vs mva2, 56/60 vs middle):
 
 The FM forward-model overlay lives in agent.py (also default OFF). The
 docstring above is the reference author's.
+
+ROUND 9 - deterministic test mode and causal re-verdicts:
+
+  Instrument (VULTURE_TEST_DET=1): the 2.8 ms clock guard in _recherche is
+  the ONLY source of cross-process nondeterminism (CPU contention from
+  orphaned Headless servers throttled wall-clock decisions differently
+  every run, sigma ~3-5 wins/60).  With the guard disabled for BOTH bots
+  (lab mva2_bot monkey-patches the verbatim opponent module), the same
+  config reproduces EXACTLY: BASE twice = 28/60, identical dealt/taken
+  totals and identical per-seed outcomes.  Every A/B at n=60 is now a
+  causal answer (~3 min/arm).
+
+  Causal verdicts (60 games/arm, VULTURE_TEST_DET=1, vs mva2):
+    SD0 (all grafts off)  32/60
+    BASE (shoot-down on)   28/60  -> the shoot-down graft is a REAL -4;
+        it re-rolls 30/60 individual games (behavior perturbation, small
+        negative drift).  Prior "57%" was noise.  Ships OFF (graft 1
+        default flipped to 0; VULTURE_BEST_SD=1 re-enables for research).
+    WHARD (death-save)    28/60, dealt/taken IDENTICAL to BASE -> zero
+        activations confirmed causally.  Root cause: the gate requires
+        best_mi > 0 (sim_missile predicting a direct hit), but the traced
+        killing warheads arrive via WALL AOE detonation, which sim_missile
+        never predicts - the gate is unreachable on the dominant death
+        pattern.  Inert as designed; the honest fix is pricing wall-AOE
+        in the cap scan, not widening the gate.
+    DUDV2 (dud hug v2)    11/60  -> catastrophic; the round-8 "recovers to
+        baseline 32/60" was pure cross-process noise.
+    vs middle (BASE)      54/60 (90%)
+
+  Death ledger (24 traced games, per-decision S/HIT/MATCH telemetry):
+    zone-class deaths 7/12 losses (4 of them alive-loss at HP<=55 inside a
+    collapsed zone), warhead 3, burst 2; 3 of 5 warhead hits taken with
+    dash READY (cd_da=0) - v14's dodge ladder rejects every cap under its
+    f >= 3.0 clearance filter.
 """
 
 import json
@@ -64,6 +98,8 @@ from pathlib import Path
 from time import perf_counter
 
 from bridge.datatypes import AIAction, FixedVector2
+
+_DET = os.environ.get("VULTURE_TEST_DET", "0") == "1"
 
 PARAMS_DEFAUT = dict(murs=True, dash_recul=True, esquives=True, eventail=False, guidage=True,
                      sans_bouclier_recharge=True, fin_de_partie=True,
@@ -321,6 +357,9 @@ class ParticipantAgent:
         self.mv_prec = (0.0, 0.0)
         self.frame_prec = -1
         self._en_spd_prev = 0.0
+        self._hp_prev = None
+        if self._trace_f is not None:
+            self._trace("MATCH", 0)
         self.sig_murs = None
         self.murs = []
         self.hist = []
@@ -989,7 +1028,7 @@ class ParticipantAgent:
         # onto the round's lane (bullets read the CURRENT aim at each emit
         # tick); a live intercept suppresses our own launch this tick.
         _sd = None
-        _sd_on = os.environ.get("VULTURE_BEST_SD", "1") == "1"
+        _sd_on = os.environ.get("VULTURE_BEST_SD", "0") == "1"
         if _sd_on and state.MissileStates and (cd_mg == 0 or rafale) and not mien:
             for m in state.MissileStates:
                 if m.Owner == team:
@@ -1169,6 +1208,42 @@ class ParticipantAgent:
                 self.tir_dir = (aim_px, aim_py)
         if _dud and _dudv2:
             dash = False
+        # ==================== BEST graft 5: warhead death-save ====================
+        # Death ledger (round 9, 24 traced games): 3 of 5 warhead hits taken
+        # landed with our dash READY - the reference dodge ladder rejected
+        # every cap (its f >= 3.0 clearance filter is unsatisfiable near
+        # walls and collapsed zone edges).  This save activates ONLY when a
+        # round threatens AND that ladder already failed: the counterfactual
+        # is a 400-600 hit, so the decision cannot cost more than it saves
+        # (the variance-immune class).  Relaxed clearance (f >= 1.2),
+        # align-then-dash like the reference ladder, shield fallback.
+        _whs_on = os.environ.get("VULTURE_BEST_WHARD", "0") == "1"
+        if _whs_on and not dash and cd_da == 0 and dash_dir is None \
+                and missile is not None and danger_missile and best_mi > 0 \
+                and not _dud:
+            txw, tyw = (missile[1] - px) / missile[0], (missile[2] - py) / missile[0]
+            cand, sc_max = None, -9.0
+            for k in range(16):
+                hx, hy = CAPS[k]
+                c = hx * txw + hy * tyw
+                if c < -0.2 or c > 0.85:
+                    continue
+                fw = min(libre(px, py, hx, hy, 3.9, murs_proches, PAD_MUR),
+                         libre_bord(px, py, hx, hy, 3.9))
+                if fw < 1.2:
+                    continue
+                sc = fw - abs(c - 0.4)
+                if sc > sc_max:
+                    cand, sc_max = (hx, hy), sc
+            if cand is not None:
+                mvx, mvy = cand
+                if lmx * cand[0] + lmy * cand[1] > 0.92:
+                    dash = True
+                self._trace("WHARD", frame, md=round(missile[0], 2), mi=best_mi,
+                            dash=int(dash), hp=hp, ehp=ehp)
+            elif cd_sh == 0 and not bouclier and missile[0] > 2.0:
+                bouclier = True
+                self._trace("WHARDSH", frame, md=round(missile[0], 2), hp=hp)
         if _dli2 and _dl is not None and not rafale and mg:
             ax, ay = _dl[0], _dl[1]
         self.k_prec = best_k
@@ -1176,6 +1251,17 @@ class ParticipantAgent:
         na = hypot(ax, ay)
         if na < 1e-6:
             ax, ay, na = ux, uy, 1.0
+        if self._trace_f is not None:
+            _drop = 0.0 if self._hp_prev is None else self._hp_prev - hp
+            if _drop > 100.0:
+                self._trace("HIT", frame, drop=round(_drop, 1), hp=round(hp, 1),
+                            px=round(px, 2), py=round(py, 2), d=round(d, 2),
+                            cd_da=cd_da, cd_sh=cd_sh, cd_mi=cd_mi, ecd_da=ecd_da)
+            self._trace("S", frame, hp=round(hp, 1), ehp=round(ehp, 1),
+                        px=round(px, 2), py=round(py, 2), zx=round(zx, 2),
+                        cd_mg=cd_mg, cd_mi=cd_mi, cd_sh=cd_sh, cd_da=cd_da,
+                        ecd_da=ecd_da, ecd_mg=ecd_mg)
+            self._hp_prev = hp
         return (mvx, mvy, ax / na, ay / na, bool(mg), bool(tir_missile), bool(bouclier), bool(dash))
 
 
@@ -1709,7 +1795,7 @@ def _recherche(mw, i, anchor, H=None, kmax=8):
     t_deb = perf_counter()
     t_lim = t_deb + 0.0028                     # garde-fou budget : retour du meilleur candidat deja evalue
     for ci, a0 in enumerate(actions_cl):
-        if ci and perf_counter() > t_lim:
+        if not _DET and ci and perf_counter() > t_lim:
             break
         sim = _cloner(mw)
         cap_idx = infos[ci][0]
