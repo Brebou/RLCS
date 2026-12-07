@@ -30,7 +30,27 @@ clean harness; baseline v14+shootdown = 34/60 vs mva2, 56/60 vs middle):
     early.  Dead on this gate family.
   graft 4 dodge-window warhead hold (VULTURE_BEST_MHOLD, lab adapter):
     hold our warhead until their dash cannot meet the impact.  Measured
-    23/60 vs mva2 - the hold gifts the reference free aggression.
+    23/60 vs mva2.  Forensics (round 8, per-event telemetry): REAL ISSUE,
+    module logic broken for the dominant case - with the enemy dash READY
+    (ecd_da=0) the hold condition is always true, so it burns the 14-frame
+    cap (~93 hold-frames/game traced) and then fires into a ready dash
+    anyway.  Pure tempo loss.
+
+  Round-8 forensics on grafts 2 and 3 (trace replay, 9 games/arm):
+    - graft 3 mechanism VERIFIED: 10 activations, 8 fizzles, zero warhead
+      damage taken; the arm's -8..-10 wins are behavioral divergence, not
+      event failure.  v2 hardening (VULTURE_BEST_DUDV2: anchor movement
+      TOWARD the round - the band logic still retreats during the hold,
+      curving the homing round past its arming point - and full dash
+      suppression) recovers 24-26 -> 32/60, i.e. back to baseline, no gain.
+    - graft 2 mechanism directionally POSITIVE but starved: landing-aim
+      windows deal 55.6 dmg/frame vs 48.3 idle (+15%), yet coverage is ~4
+      windows per 9 games (rafale overlaps only 23% of enemy dashes).
+      Single-shot extension (VULTURE_BEST_DLI2) flat (32/60).
+    - Structural lesson: on a deterministic engine any behavior change
+      re-rolls every close game, so rare-event grafts (about 1 activation
+      per game) carry a variance tax their expected value rarely clears.
+      The shoot-down graft ships because it fires many times per game.
 
 The FM forward-model overlay lives in agent.py (also default OFF). The
 docstring above is the reference author's.
@@ -275,7 +295,17 @@ class ParticipantAgent:
         if params:
             self._maj(params)
         self.rng = random.Random(2026)
+        self._trace_f = None
+        _tp = os.environ.get("VULTURE_BEST_TRACE")
+        if _tp:
+            self._trace_f = open(f"{_tp}.{os.getpid()}.jsonl", "a")
+        self._dud_mark = None
         self._reset()
+
+    def _trace(self, kind, frame, **kw):
+        if self._trace_f is not None:
+            self._trace_f.write(json.dumps(dict(k=kind, f=frame, **kw)) + "\n")
+            self._trace_f.flush()
 
     def _maj(self, d):
         for k, v in d.items():
@@ -474,6 +504,7 @@ class ParticipantAgent:
         # or dash lets it arm and chase for 600.  Hold ground, spend nothing.
         _dud = False
         _dud_on = os.environ.get("VULTURE_BEST_DUD", "0") == "1"
+        _dudv2 = os.environ.get("VULTURE_BEST_DUDV2", "0") == "1"
         if _dud_on and missile is not None:
             _adm = None
             for m in state.MissileStates:
@@ -484,6 +515,17 @@ class ParticipantAgent:
                     _adm = (ddm, bool(getattr(m, "Armed", True)))
             if _adm is not None and not _adm[1] and _adm[0] < 1.3:
                 _dud = True
+            if _dud:
+                if self._dud_mark is None:
+                    self._dud_mark = (frame, hp)
+                    self._trace("DUD", frame, md=round(_adm[0], 3), hp=hp,
+                                dash_cd=cd_da)
+            elif self._dud_mark is not None:
+                f0, hp0 = self._dud_mark
+                self._dud_mark = None
+                drop = hp0 - hp
+                self._trace("DUD_END", frame, hp0=hp0, hp=hp, drop=round(drop, 1),
+                            fizzle=drop < 1.0, ate=drop > 100.0)
 
         # ==================== BEST graft 2: dash-landing interception ====================
         # Engine truth: a dash carries 3.75 u along the PREVIOUS decision's
@@ -496,6 +538,13 @@ class ParticipantAgent:
         _en_spd = hypot(evx, evy)
         _dl = None
         _dl_on = os.environ.get("VULTURE_BEST_DLI", "0") == "1"
+        _dli2 = os.environ.get("VULTURE_BEST_DLI2", "0") == "1"
+        if _en_spd > 10.0 and self._en_spd_prev <= 10.0:
+            self._trace("EDASH", frame, cd_mg=cd_mg, d=round(d, 2),
+                        ecd_da=ecd_da, ehp=ehp)
+        if _en_spd > 10.0:
+            self._trace("EDASHF", frame, ehp=round(ehp, 1), cd_mg=cd_mg,
+                        dl=int(_dl_on))
         if _dl_on and _en_spd > 10.0:
             uxv, uyv = evx / _en_spd, evy / _en_spd
             trav = 0.417 if self._en_spd_prev <= 10.0 else 1.875
@@ -714,6 +763,16 @@ class ParticipantAgent:
         w_cov = G["w_couvert"] if (P["couvert"] and cd_mg > 24 and ecd_mg < 60 and mode != -1 and not ferme and d > 3.0) else 0.0
         if P["fuite_couvert"] and fuite and d > 2.0:
             w_cov = 1.0
+        if _dud and _dudv2 and missile is not None:
+            # v2 hardening (forensics round 8): the dud events themselves were
+            # clean (8/10 fizzles, zero warhead damage) yet the arm lost ~8
+            # wins - the band logic still RETREATS during the hold, curving
+            # the homing round past its 1.0 u arming point.  Anchor the cap
+            # scan TOWARD the round instead: head-on contact shortens its
+            # path, and closing faster widens the fizzle window (contact
+            # travel < 1.0 u up to md 2.86 at full closure).
+            Dx, Dy = (missile[1] - px) / missile[0], (missile[2] - py) / missile[0]
+
         best_k, best_s, best_hits, best_th, best_mi = -1, -1e9, 0, 9.0, 0
         libres = [0.0] * 16
         for k in range(16):
@@ -917,6 +976,7 @@ class ParticipantAgent:
                 ax, ay = dx + s_ * (tx - ex), dy + s_ * (ty - ey)
             if _dl is not None:
                 ax, ay = _dl[0], _dl[1]
+                self._trace("DLI", frame, hp=hp, ehp=ehp, d=round(d, 2))
         # ==================== BEST graft 1: warhead shoot-down ====================
         # Vulture-validated trait absent from v14: bullets detonate armed
         # warheads, and at md 2.2-7.0 approaching with ti <= 1.3 the burst
@@ -1013,7 +1073,12 @@ class ParticipantAgent:
             if ecd_da < (d - 1.5) / 9.0 * 60.0 + 4.0 and self.att_mi < G["mt_attente"]:
                 tir_missile = False
                 self.att_mi += 1
+                self._trace("MHOLD", frame, d=round(d, 2), ecd_da=ecd_da,
+                            hp=hp, ehp=ehp, held=self.att_mi)
             else:
+                if self.att_mi > 0:
+                    self._trace("MFIRE", frame, d=round(d, 2), ecd_da=ecd_da,
+                                hp=hp, ehp=ehp, held=self.att_mi)
                 self.att_mi = 0
 
         bouclier = False
@@ -1102,6 +1167,10 @@ class ParticipantAgent:
             if tir_missile:
                 self.tir_recent = 3
                 self.tir_dir = (aim_px, aim_py)
+        if _dud and _dudv2:
+            dash = False
+        if _dli2 and _dl is not None and not rafale and mg:
+            ax, ay = _dl[0], _dl[1]
         self.k_prec = best_k
         self.mv_prec = (mvx, mvy)
         na = hypot(ax, ay)
