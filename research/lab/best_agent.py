@@ -88,6 +88,29 @@ ROUND 9 - deterministic test mode and causal re-verdicts:
     collapsed zone), warhead 3, burst 2; 3 of 5 warhead hits taken with
     dash READY (cd_da=0) - v14's dodge ladder rejects every cap under its
     f >= 3.0 clearance filter.
+
+ROUND 10 - fresh-view posture experiments (all causal, det, vs mva2,
+baseline clean 32/60, all shipped OFF):
+
+  graft 6 PUNISH (VULTURE_BEST_PUNISH): fire the warhead the instant the
+    enemy dash is burned past impact time (ecd_da > d/9*60 + 6) - a
+    geometrically unoutplayable window.  24/60 (-8): the warhead is worth
+    more as a threat held over the enemy's positioning than spent on
+    cooldown parity; v14's own licensing already prices this correctly.
+  graft 7 MATADOR (VULTURE_BEST_MATADOR): present a still target at
+    6.2-7.4 u while their warhead is loaded and gun is down, to pull the
+    launch on their tempo and punish the 1.5 s reload.  10/60 (-22):
+    a still target at burst range is a free fan; v14 never takes the
+    bait - its fire licensing IS the anti-matador.
+  MUR (VULTURE_BEST_MUR, lab adapter param): v14's built-in wall-bank
+    warhead pathing (detour blind-side shots), shipped disabled by the
+    reference author.  29/60 (-3): bank shots concede the tempo the
+    straight round already threatens with.
+  PUNISH+MATADOR 6/60 - the two postures compound destructively.
+
+  Round-10 lesson: every flashy commitment loses to the reference bot's
+  discipline.  The exploitable surface is not posture or tempo - it is
+  sim fidelity (wall-AOE pricing) and the zone race.
 """
 
 import json
@@ -609,6 +632,12 @@ class ParticipantAgent:
         punir = P["punir"] and G["pun_cd"] < ecd_mg <= 92 and cd_mg < 16 and vue
         if punir:
             bas, haut = G["pun_bas"], G["pun_haut"]
+        _mat_on = os.environ.get("VULTURE_BEST_MATADOR", "0") == "1"
+        if _mat_on and mode == 0 and not ferme and vue and cd_mg > 12 and cd_mi < 45 \
+                and ecd_mi == 0 and ecd_mg > 40 and 5.2 < d < 7.6:
+            bas, haut = 6.2, 7.4
+            self._trace("MATADOR", frame, d=round(d, 2), ecd_mi=ecd_mi, ecd_mg=ecd_mg,
+                        cd_mi=cd_mi, hp=hp, ehp=ehp)
         pred = P["predateur"] and cd_mg <= 12 and mode != 1
         if pred:
             bas, haut = G["pr_bas"], G["pr_haut"]
@@ -1119,6 +1148,17 @@ class ParticipantAgent:
                     self._trace("MFIRE", frame, d=round(d, 2), ecd_da=ecd_da,
                                 hp=hp, ehp=ehp, held=self.att_mi)
                 self.att_mi = 0
+        _pun_on = os.environ.get("VULTURE_BEST_PUNISH", "0") == "1"
+        if _pun_on and cd_mi == 0 and not tir_missile and not mg and not rafale \
+                and G["missile_min"] < d < 14.0 \
+                and en_vue(px + ux * 1.5, py + uy * 1.5, obst_m, 0.35) \
+                and libre(px, py, ux, uy, 1.6, obst, 0.35) >= 1.6:
+            t_imp = (d / 9.0) * 60.0 + 6.0
+            if ecd_da > t_imp:
+                tir_missile = True
+                ax, ay = dx, dy
+                self._trace("PUNISH", frame, d=round(d, 2), ecd_da=ecd_da,
+                            t_imp=round(t_imp, 1), hp=hp, ehp=ehp)
 
         bouclier = False
         if contre_bouclier and cd_sh == 0 and d > 2.6 and ecd_mg >= 104 and aim_px * ux + aim_py * uy > 0.9:

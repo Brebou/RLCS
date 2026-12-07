@@ -76,6 +76,8 @@ class BestBot(Mva2Bot):
         self.agent = _BestAgent()
         if os.environ.get("VULTURE_BEST_MHOLD", "0") == "1":
             self.agent.p["missile_timing"] = True
+        if os.environ.get("VULTURE_BEST_MUR", "0") == "1":
+            self.agent.p["missile_mur"] = True
         self._fm_seen = {}
         self._n = 0
 
